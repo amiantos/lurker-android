@@ -22,9 +22,9 @@ class AvatarInkTest {
     @Test
     fun eitherSideOfTheLineInTheBuiltInPalettes() {
         // The colours nearest the line: the dark palette's darkest (#ed6c89, 0.305) and the light
-        // palette's lightest (#409ba9, 0.274), around 0.28. The kit's test walks both whole.
+        // palette's lightest (#cc7a0a, 0.268), around 0.28. The kit's test walks both whole.
         assertEquals(AvatarInk.Dark, AvatarColumn.inkOn(Color(0xFFED6C89)))
-        assertEquals(AvatarInk.Light, AvatarColumn.inkOn(Color(0xFF409BA9)))
+        assertEquals(AvatarInk.Light, AvatarColumn.inkOn(Color(0xFFCC7A0A)))
     }
 
     @Test
