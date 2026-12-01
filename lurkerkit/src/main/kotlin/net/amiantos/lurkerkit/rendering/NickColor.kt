@@ -47,7 +47,7 @@ object IRCPalette {
      */
     val mircLight: List<String> = listOf(
         "#ffffff", "#000000", "#3163c0", "#269d69", "#e14775", "#b52d55", "#7058be", "#e16032",
-        "#cc7a0a", "#688f2d", "#1c8ca8", "#409ba9", "#4268c5", "#c12d5b", "#7f7f7f", "#d2d2d2",
+        "#cc7a0a", "#688f2d", "#1c8ca8", "#3e96a4", "#4268c5", "#c12d5b", "#7f7f7f", "#d2d2d2",
     )
 
     /**
@@ -72,6 +72,8 @@ object IRCPalette {
      * lightness compressed toward a legible band (`L → 0.575 + (L−mean)·0.55`) rather than
      * pinned — pinning would collapse the three purples and two blues, which differ mostly in
      * lightness, into near-duplicates. Chroma held.
+     * One exception: `#409ba9` came out at 2.98:1 on the light
+     * canvas and was taken down by hand to `#3e96a4` (3.16:1), same hue.
      *
      * Every entry clears WCAG's 3:1 large-text bar on the light canvas, which is the right bar
      * since nicks always render bold. Yellows unavoidably read as gold: a pure yellow can't be
@@ -80,7 +82,7 @@ object IRCPalette {
     val nickLight: List<String> = listOf(
         "#e14775", "#e16032", "#cc7a0a", "#269d69", "#1c8ca8", "#7058be", "#b52d55",
         "#9a5f30", "#a68500", "#688f2d", "#3d8f9b", "#7061b1", "#c12d5b", "#b66621",
-        "#759247", "#409ba9", "#7767bd", "#4268c5", "#3163c0",
+        "#759247", "#3e96a4", "#7767bd", "#4268c5", "#3163c0",
     )
 }
 
