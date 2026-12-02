@@ -26,7 +26,7 @@ enum class AvatarInk(val rawValue: String) {
         /**
          * Above this relative luminance a tile's colour takes dark ink, at or below it light. The
          * two built-in nick palettes sit either side (the dark theme's pastels start at 0.305, the
-         * light theme's stop at 0.274), so each keeps the ink it was drawn for. The dark theme's
+         * light theme's stop at 0.268), so each keeps the ink it was drawn for. The dark theme's
          * muted grey (#939293, 0.289), which the apps put under a server line's mark, is above it
          * too.
          */
