@@ -14,6 +14,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -41,9 +42,9 @@ internal fun CategoryNameDialog(
     onDismiss: () -> Unit,
     onConfirm: (name: String) -> Unit,
 ) {
-    val renaming = (prompt as? CategoryPrompt.Rename)?.category
-    val placing = (prompt as? CategoryPrompt.Create)?.placing
-    var text by remember(prompt) {
+    val renaming = prompt as? CategoryPrompt.Rename
+    val placing = (prompt as? CategoryPrompt.Create)?.placingName
+    var text by rememberSaveable(prompt, stateSaver = TextFieldValue.Saver) {
         val name = renaming?.name.orEmpty()
         // The old name selected, so typing replaces it.
         mutableStateOf(TextFieldValue(name, selection = TextRange(0, name.length)))
@@ -53,7 +54,7 @@ internal fun CategoryNameDialog(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     // What the dialog says when the name is free.
-    val note = placing?.let { "${it.displayName()} will be moved into it." }
+    val note = placing?.let { "$it will be moved into it." }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (renaming == null) "New Category" else "Rename Category") },

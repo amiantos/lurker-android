@@ -797,6 +797,17 @@ class BufferListModelTest {
     }
 
     @Test
+    fun aFoldedFriendsWithNothingNewStillDrawsItsHeader() {
+        // A friend's row is synthesized, so Friends can be the whole list with no buffer behind it.
+        val inputs = BufferListInputs.of(
+            state(favorites = listOf(favorite(1, "alice", 10)), categories = emptyList(), foldedSections = setOf(SidebarSection.Friends)),
+        )
+        val built = BufferListModel.buildSections(inputs)
+        assertTrue(built.single().rows.isEmpty())
+        assertEquals(BufferListPlaceholder.None, BufferListModel.placeholder(inputs, built, draws = true))
+    }
+
+    @Test
     fun hintsArePooledAcrossFavoritesAndCategories() {
         val sections = sections(
             state(
@@ -950,7 +961,9 @@ class BufferListModelTest {
     fun aCategoryNameIsUsableUnlessEmptyUnchangedTooLongOrTaken() {
         val side = BufferCategory(id = 6, name = "Side Projects")
         val categories = listOf(work, side)
-        fun check(text: String, renaming: BufferCategory? = null) = BufferListModel.checkCategoryName(text, categories, renaming)
+        fun check(text: String, renaming: BufferCategory? = null) = BufferListModel.checkCategoryName(
+            text, categories, renaming?.let { CategoryPrompt.Rename(id = it.id, name = it.name) },
+        )
         assertEquals(CategoryNameCheck("Night Work", problem = null, canConfirm = true), check("  Night   Work "))
         assertFalse(check("  ").canConfirm)
         assertNull(check("  ").problem)

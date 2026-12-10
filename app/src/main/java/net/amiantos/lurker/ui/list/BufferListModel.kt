@@ -690,10 +690,14 @@ data class CategoryChoice(val id: Int, val name: String, val current: Boolean)
 
 /** What the category name dialog is for (lurker#1531). */
 sealed interface CategoryPrompt {
-    /** A new category. With [placing], that buffer is filed in it in the same step. */
-    data class Create(val placing: Buffer?) : CategoryPrompt
+    /**
+     * A new category. With [placing], that buffer is filed in it in the same step; [placingName]
+     * is what the dialog calls it.
+     */
+    data class Create(val placing: BufferKey? = null, val placingName: String? = null) : CategoryPrompt
 
-    data class Rename(val category: BufferCategory) : CategoryPrompt
+    /** The category by id, and its name when the dialog opened. */
+    data class Rename(val id: Int, val name: String) : CategoryPrompt
 }
 
 /** A typed category name, judged against the categories as they stand. */
@@ -762,7 +766,11 @@ object BufferListModel {
         if (!draws) BufferListPlaceholder.Loading else BufferListPlaceholder.of(
             // A category's header alone is not a buffer: an empty one mustn't hide "No networks
             // yet" from an account whose last network went.
-            hasBuffers = sections.any { it.rows.isNotEmpty() || it.header.log != null },
+            // A folded Friends or Favorites has rows it isn't listing, and its header is the
+            // way back to them.
+            hasBuffers = sections.any {
+                it.rows.isNotEmpty() || it.header.log != null || (it.header.folded && it.id !is SectionId.Category)
+            },
             hasNetworks = inputs.networks.isNotEmpty(),
             backlogComplete = inputs.backlogComplete,
         )
@@ -1290,7 +1298,11 @@ object BufferListModel {
      * A name typed into the category dialog: usable when it isn't empty, unchanged, too long, or
      * another category's. This one's own name in another case is a rename.
      */
-    fun checkCategoryName(text: String, categories: List<BufferCategory>, renaming: BufferCategory?): CategoryNameCheck {
+    fun checkCategoryName(
+        text: String,
+        categories: List<BufferCategory>,
+        renaming: CategoryPrompt.Rename?,
+    ): CategoryNameCheck {
         val name = BufferCategory.normalized(text)
         val taken = categories.firstOrNull { it.name.lowercase() == name.lowercase() && it.id != renaming?.id }
         val problem = when {

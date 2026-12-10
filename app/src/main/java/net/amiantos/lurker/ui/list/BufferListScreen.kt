@@ -44,6 +44,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -165,7 +167,8 @@ fun BufferListScreen(
     var optimistic by remember { mutableStateOf<OptimisticFavorites?>(null) }
     // The same for a row dropped inside a category, one per category — see `CategoryDrop`.
     var categoryDrops by remember { mutableStateOf<Map<Int, CategoryDrop>>(emptyMap()) }
-    var categoryPrompt by remember { mutableStateOf<CategoryPrompt?>(null) }
+    // Saved, with the dialog's text, so a rotation doesn't throw away a half-typed name.
+    var categoryPrompt by rememberSaveable(stateSaver = CategoryPromptSaver) { mutableStateOf<CategoryPrompt?>(null) }
     var drag by remember { mutableStateOf<DragSession?>(null) }
     val events = LocalAppEvents.current
 
@@ -282,10 +285,14 @@ fun BufferListScreen(
                 events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
             }
         },
-        onNewCategory = { buffer -> categoryPrompt = CategoryPrompt.Create(placing = buffer) },
+        onNewCategory = { buffer ->
+            categoryPrompt = CategoryPrompt.Create(placing = buffer.key, placingName = buffer.displayName())
+        },
         onRenameCategory = { categoryId ->
             // The category as it is at the tap: it may have been renamed since.
-            model.state.categories.firstOrNull { it.id == categoryId }?.let { categoryPrompt = CategoryPrompt.Rename(it) }
+            model.state.categories.firstOrNull { it.id == categoryId }?.let {
+                categoryPrompt = CategoryPrompt.Rename(id = it.id, name = it.name)
+            }
         },
         onDeleteCategory = { categoryId ->
             // Its buffers go back under their networks; nothing is closed.
@@ -411,16 +418,44 @@ fun BufferListScreen(
             categories = inputs.categories,
             onDismiss = { categoryPrompt = null },
             onConfirm = { name ->
-                categoryPrompt = null
                 val write = when (prompt) {
-                    is CategoryPrompt.Create -> CategoryWrite.Create(name = name, placing = prompt.placing?.key)
-                    is CategoryPrompt.Rename -> CategoryWrite.Rename(id = prompt.category.id, name = name)
+                    is CategoryPrompt.Create -> CategoryWrite.Create(name = name, placing = prompt.placing)
+                    is CategoryPrompt.Rename -> CategoryWrite.Rename(id = prompt.id, name = name)
                 }
-                if (!model.writeCategory(write)) events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
+                // Closed only once it went out: offline the dialog stays, with the name still in it.
+                if (model.writeCategory(write)) {
+                    categoryPrompt = null
+                } else {
+                    events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
+                }
             },
         )
     }
 }
+
+/** A [CategoryPrompt] as plain values, for the saved instance state. */
+private val CategoryPromptSaver = Saver<CategoryPrompt?, List<Any?>>(
+    save = { prompt ->
+        when (prompt) {
+            null -> emptyList()
+            is CategoryPrompt.Create -> listOf("create", prompt.placing?.networkId, prompt.placing?.target, prompt.placingName)
+            is CategoryPrompt.Rename -> listOf("rename", prompt.id, prompt.name)
+        }
+    },
+    restore = { saved ->
+        when (saved.firstOrNull()) {
+            "create" -> {
+                val target = saved[2] as? String
+                CategoryPrompt.Create(
+                    placing = target?.let { BufferKey(networkId = saved[1] as? Int, target = it) },
+                    placingName = saved[3] as? String,
+                )
+            }
+            "rename" -> CategoryPrompt.Rename(id = saved[1] as Int, name = saved[2] as String)
+            else -> null
+        }
+    },
+)
 
 /** What the list's touches do. One object so the content composable stays stateless (previews). */
 internal class BufferListActions(
@@ -1012,7 +1047,11 @@ private fun RowWithMenu(
                     onClick = { picksCategory = false },
                 )
                 HorizontalDivider()
-                shown.categories.forEach { choice ->
+                // Read again while the menu sits open, as the Notifications mark is: a category
+                // deleted on another device would otherwise stay here as a tap that does nothing.
+                val choices = remember(actions.menuEpoch, shown) { actions.menuFor(buffer)?.categories ?: shown.categories }
+                val current = choices.firstOrNull { it.current }
+                choices.forEach { choice ->
                     DropdownMenuItem(
                         modifier = Modifier.semantics { selected = choice.current },
                         text = { Text(choice.name) },
@@ -1029,7 +1068,7 @@ private fun RowWithMenu(
                         },
                     )
                 }
-                if (shown.categories.isNotEmpty()) HorizontalDivider()
+                if (choices.isNotEmpty()) HorizontalDivider()
                 DropdownMenuItem(
                     text = { Text("New Category…") },
                     onClick = {
@@ -1037,7 +1076,7 @@ private fun RowWithMenu(
                         actions.onNewCategory(buffer)
                     },
                 )
-                shown.currentCategory?.let { current ->
+                if (current != null) {
                     DropdownMenuItem(
                         text = { Text("Remove from ${current.name}") },
                         onClick = {

@@ -1,5 +1,5 @@
 {
-  "pin": "4a461b6feab74970792fe988c901569ed2a7c2dd",
+  "pin": "992a82da0c817e402cfe890ec3d527b2654cdc70",
   "tranches": [
     {
       "id": "T1",
@@ -229,6 +229,15 @@
         "Model/MessageOrder.swift",
         "Model/FeedAnswer.swift",
         "Model/NotifyLadder.swift"
+      ]
+    },
+    {
+      "id": "S11",
+      "title": "Sync to lurker-ios 992a82d",
+      "about": "lurker-ios#274 (lurker#1627, the web's lurker#1531 and lurker#1432), custom categories and folding groups: `Category` (`BufferCategory`, `SidebarSection`, `SectionFolds`, `CategoryWrite` and its wire verbs, `FoldVerb`, and `SidebarFold`, the rule for what a folded group still lists) and `CategoryArgs` (the web's `/category` grammar and tokenizer) are new. `ServerFrame`/`FrameParser` gain `categories-changed`, `network-collapsed-changed` and the snapshot's per-network `collapsed`; `ChatState` holds the categories, the folds and whether the server has stated either (`categoriesKnown`, `networkFoldKnown`), and rewrites a category entry on `buffer-renamed`; `LurkerClient` and `ChatViewModel` send the writes and draw a fold at once; `CommandParser` resolves `/category` and `/cat`. All ported.",
+      "files": [
+        "Model/Category.swift",
+        "Commands/CategoryArgs.swift"
       ]
     },
     {
