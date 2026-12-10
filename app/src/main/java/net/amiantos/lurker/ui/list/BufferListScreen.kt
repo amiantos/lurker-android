@@ -82,9 +82,11 @@ import net.amiantos.lurker.ui.shell.transparentTopBarColors
 import net.amiantos.lurker.ui.theme.LurkerIcons
 import net.amiantos.lurker.ui.theme.LurkerTheme
 import net.amiantos.lurkerkit.model.Buffer
+import net.amiantos.lurkerkit.model.BufferCategory
 import net.amiantos.lurkerkit.model.BufferKey
 import net.amiantos.lurkerkit.model.BufferKind
 import net.amiantos.lurkerkit.model.BufferListPlaceholder
+import net.amiantos.lurkerkit.model.CategoryWrite
 import net.amiantos.lurkerkit.model.ComposerDraft
 import net.amiantos.lurkerkit.model.ConnectionBannerState
 import net.amiantos.lurkerkit.model.ConnectionState
@@ -161,6 +163,9 @@ fun BufferListScreen(
     val inputs by inputsFlow.collectAsStateWithLifecycle(initialValue = initialInputs)
 
     var optimistic by remember { mutableStateOf<OptimisticFavorites?>(null) }
+    // The same for a row dropped inside a category, one per category — see `CategoryDrop`.
+    var categoryDrops by remember { mutableStateOf<Map<Int, CategoryDrop>>(emptyMap()) }
+    var categoryPrompt by remember { mutableStateOf<CategoryPrompt?>(null) }
     var drag by remember { mutableStateOf<DragSession?>(null) }
     val events = LocalAppEvents.current
 
@@ -193,10 +198,18 @@ fun BufferListScreen(
         if (optimistic?.let { it.burstAtDrop != inputs.burstGeneration } == true) optimistic = null
     }
 
+    // A category's dropped order lasts as long: until that category's order changes, or a new burst.
+    LaunchedEffect(inputs.categories, inputs.burstGeneration) {
+        val current = BufferListModel.currentDrops(categoryDrops, inputs.categories, inputs.burstGeneration)
+        if (current.size != categoryDrops.size) categoryDrops = current
+    }
+
+    // A folded group lists the buffer open beside the list, so which rows it has moves with it.
+    val openBeside = if (sideBySide) openKey?.id else null
     // Stage two. `inputs` compares by identity, so this rebuilds exactly when stage one let a frame
-    // through, or the shadow order moved.
-    val built = remember(inputs, optimistic, draws) {
-        if (draws) BufferListModel.buildSections(inputs, optimistic) else emptyList()
+    // through, or a shadow order moved.
+    val built = remember(inputs, optimistic, categoryDrops, draws, openBeside) {
+        if (draws) BufferListModel.buildSections(inputs, optimistic, categoryDrops, openBeside) else emptyList()
     }
     val latestBuilt by rememberUpdatedState(built)
     val sections = drag?.rendered() ?: built
@@ -251,8 +264,37 @@ fun BufferListScreen(
                 }
             }
         },
+        onToggleFold = { header ->
+            // The store takes the change at once and the server's echo settles it, on this device
+            // and the others. Offline it says so and stays put, as the web does: a fold that went
+            // nowhere would be undone by the next snapshot.
+            val collapsed = !header.folded
+            val sent = when (val fold = header.fold) {
+                is FoldTarget.BuiltIn -> model.setSectionCollapsed(fold.section, collapsed = collapsed)
+                is FoldTarget.Category -> model.setCategoryCollapsed(id = fold.categoryId, collapsed = collapsed)
+                is FoldTarget.Network -> model.setNetworkCollapsed(networkId = fold.networkId, collapsed = collapsed)
+                null -> true
+            }
+            if (!sent) events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
+        },
+        onPlaceInCategory = { buffer, categoryId ->
+            if (!model.writeCategory(CategoryWrite.Place(buffer.key, categoryId = categoryId))) {
+                events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
+            }
+        },
+        onNewCategory = { buffer -> categoryPrompt = CategoryPrompt.Create(placing = buffer) },
+        onRenameCategory = { categoryId ->
+            // The category as it is at the tap: it may have been renamed since.
+            model.state.categories.firstOrNull { it.id == categoryId }?.let { categoryPrompt = CategoryPrompt.Rename(it) }
+        },
+        onDeleteCategory = { categoryId ->
+            // Its buffers go back under their networks; nothing is closed.
+            if (!model.writeCategory(CategoryWrite.Delete(id = categoryId))) {
+                events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
+            }
+        },
         onDragStarted = { sectionId, key ->
-            drag = DragSession.begin(latestBuilt, sectionId, key, inputs.favorites)
+            drag = DragSession.begin(latestBuilt, sectionId, key, inputs.favorites, inputs.categories)
         },
         onMove = move@{ fromLazyKey, toLazyKey ->
             val session = drag ?: return@move
@@ -268,6 +310,25 @@ fun BufferListScreen(
             // would otherwise leave the list frozen on whatever it held when the row was lifted.
             drag = null
             if (cancelled) return@stop
+            val categoryId = (session.sectionId as? SectionId.Category)?.categoryId
+            if (categoryId != null) {
+                // The same drop against the category's own order, with the same rule: only one that
+                // went out is shadowed.
+                val categories = inputs.categories
+                val ids = session.categoryDropOrder(categories, categoryDrops) ?: return@stop
+                if (!model.writeCategory(CategoryWrite.ReorderBuffers(categoryId = categoryId, bufferIds = ids))) {
+                    events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
+                    return@stop
+                }
+                categoryDrops = categoryDrops + (
+                    categoryId to CategoryDrop(
+                        bufferIds = ids,
+                        storedIds = BufferListModel.bufferOrders(categories)[categoryId].orEmpty(),
+                        burstAtDrop = inputs.burstGeneration,
+                    )
+                    )
+                return@stop
+            }
             val current = inputs.favorites
             val order = session.dropOrder(current, optimistic) ?: return@stop
             // ⚠ Only a drop that went out is kept. The shadow order below lasts until favorites
@@ -343,6 +404,22 @@ fun BufferListScreen(
             (toasts.takeActive() as? StatusToast.Notification)?.notification?.let { openNotification(model, events, it) }
         },
     )
+
+    categoryPrompt?.let { prompt ->
+        CategoryNameDialog(
+            prompt = prompt,
+            categories = inputs.categories,
+            onDismiss = { categoryPrompt = null },
+            onConfirm = { name ->
+                categoryPrompt = null
+                val write = when (prompt) {
+                    is CategoryPrompt.Create -> CategoryWrite.Create(name = name, placing = prompt.placing?.key)
+                    is CategoryPrompt.Rename -> CategoryWrite.Rename(id = prompt.category.id, name = name)
+                }
+                if (!model.writeCategory(write)) events?.send(AppEvent.Notice(BufferListModel.NOT_CONNECTED))
+            },
+        )
+    }
 }
 
 /** What the list's touches do. One object so the content composable stays stateless (previews). */
@@ -359,6 +436,14 @@ internal class BufferListActions(
     val onNotifyRung: (NotifyLadder.Scope, NotifyRung) -> Unit = { _, _ -> },
     val onJoin: (Buffer) -> Unit,
     val onToggleFavorite: (Buffer, isFavorite: Boolean) -> Unit,
+    /** Fold a header's group, or open it (lurker#1432). */
+    val onToggleFold: (Header) -> Unit = {},
+    /** File a buffer in a category, or with null take it out of the one it is in (lurker#1531). */
+    val onPlaceInCategory: (Buffer, categoryId: Int?) -> Unit = { _, _ -> },
+    /** Ask for a new category's name, to file this buffer in. */
+    val onNewCategory: (Buffer) -> Unit = {},
+    val onRenameCategory: (categoryId: Int) -> Unit = {},
+    val onDeleteCategory: (categoryId: Int) -> Unit = {},
     val onDragStarted: (SectionId, key: String) -> Unit,
     val onMove: (fromLazyKey: String, toLazyKey: String) -> Unit,
     val onDragStopped: (cancelled: Boolean) -> Unit,
@@ -626,23 +711,12 @@ private fun RosterList(
             for ((id, entry) in section.entries) {
                 when (entry) {
                     is Entry.HeaderEntry -> item(key = id.lazyKey, contentType = "header") {
-                        val log = entry.header.log
-                        RosterHeader(
-                            header = entry.header,
-                            isOpen = log != null && isOpen(log.buffer),
-                            // A network's header opens its server log, as the web's does.
-                            gestures = if (log == null) {
-                                Modifier
-                            } else {
-                                Modifier.clickable(onClickLabel = "open the server log", role = Role.Button) {
-                                    actions.onOpen(log)
-                                }
-                            },
-                        )
+                        HeaderItem(header = entry.header, isOpen = ::isOpen, actions = actions)
                     }
                     Entry.PinBreak -> item(key = id.lazyKey, contentType = "pins") { PinBreak() }
                     is Entry.BufferEntry -> item(key = id.lazyKey, contentType = "row") {
-                        if (section.id.reorderable) {
+                        // Not a folded group's rows: those are what's new, not the order.
+                        if (section.reorderable) {
                             ReorderableRow(
                                 reorderState = reorderState,
                                 sectionId = section.id,
@@ -661,6 +735,69 @@ private fun RosterList(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * A group's header and what its touches do.
+ *
+ * A network's opens its server log, as the web's does, and its chevron folds. Any other header that
+ * folds — Friends, Favorites, a category — has no log to open, so a tap anywhere on it folds. A
+ * category's long-press is its menu: Rename and Delete.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HeaderItem(header: Header, isOpen: (Buffer) -> Boolean, actions: BufferListActions) {
+    val log = header.log
+    val fold = if (header.fold == null) null else ({ actions.onToggleFold(header) })
+    val categoryId = header.categoryId
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        RosterHeader(
+            header = header,
+            isOpen = log != null && isOpen(log.buffer),
+            gestures = when {
+                log != null -> Modifier.clickable(onClickLabel = "open the server log", role = Role.Button) {
+                    actions.onOpen(log)
+                }
+                fold == null -> Modifier
+                categoryId != null -> Modifier.combinedClickable(
+                    role = Role.Button,
+                    onClickLabel = BufferListModel.foldLabel(header).lowercase(),
+                    onLongClickLabel = MENU_LABEL,
+                    onLongClick = { menu = true },
+                    onClick = fold,
+                )
+                else -> Modifier.clickable(
+                    onClickLabel = BufferListModel.foldLabel(header).lowercase(), role = Role.Button, onClick = fold,
+                )
+            },
+            onFold = fold,
+        )
+        if (categoryId != null) {
+            DropdownMenu(
+                expanded = menu,
+                onDismissRequest = { menu = false },
+                offset = DpOffset(RosterMetrics.inset, 0.dp),
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Rename Category…") },
+                    onClick = {
+                        menu = false
+                        actions.onRenameCategory(categoryId)
+                    },
+                )
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text("Delete Category") },
+                    colors = MenuDefaults.itemColors(textColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        menu = false
+                        actions.onDeleteCategory(categoryId)
+                    },
+                )
             }
         }
     }
@@ -817,13 +954,16 @@ private fun RowWithMenu(
     content: @Composable (openMenu: () -> Unit, closeMenu: () -> Unit) -> Unit,
 ) {
     var menu by remember { mutableStateOf<RowMenu?>(null) }
-    // Which page of the menu is up: its items, or the Notifications rungs (iOS's submenu).
+    // Which page of the menu is up: its items, the Notifications rungs or the categories (iOS's
+    // submenus).
     var picksNotify by remember { mutableStateOf(false) }
+    var picksCategory by remember { mutableStateOf(false) }
     val buffer = row.buffer
     Box {
         content(
             {
                 picksNotify = false
+                picksCategory = false
                 menu = actions.menuFor(buffer)
             },
             { menu = null },
@@ -863,6 +1003,49 @@ private fun RowWithMenu(
                         },
                     )
                 }
+            } else if (shown != null && picksCategory && shown.categories != null) {
+                // File it in one, make one for it, or take it out: the web's, on a page of its own
+                // for the web's reason — a long list of categories doesn't make a long menu of this one.
+                DropdownMenuItem(
+                    text = { Text("Category") },
+                    leadingIcon = { Icon(LurkerIcons.ArrowBack, contentDescription = "Back") },
+                    onClick = { picksCategory = false },
+                )
+                HorizontalDivider()
+                shown.categories.forEach { choice ->
+                    DropdownMenuItem(
+                        modifier = Modifier.semantics { selected = choice.current },
+                        text = { Text(choice.name) },
+                        // Already there: marked, and nothing to tap.
+                        enabled = !choice.current,
+                        trailingIcon = if (choice.current) {
+                            { Icon(LurkerIcons.Check, contentDescription = null) }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            menu = null
+                            actions.onPlaceInCategory(buffer, choice.id)
+                        },
+                    )
+                }
+                if (shown.categories.isNotEmpty()) HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text("New Category…") },
+                    onClick = {
+                        menu = null
+                        actions.onNewCategory(buffer)
+                    },
+                )
+                shown.currentCategory?.let { current ->
+                    DropdownMenuItem(
+                        text = { Text("Remove from ${current.name}") },
+                        onClick = {
+                            menu = null
+                            actions.onPlaceInCategory(buffer, null)
+                        },
+                    )
+                }
             } else if (shown != null) {
                 val destructive = MenuDefaults.itemColors(textColor = MaterialTheme.colorScheme.error)
                 // A parted channel keeps its row and its history, and getting back in is the usual
@@ -891,9 +1074,18 @@ private fun RowWithMenu(
                         },
                     )
                 }
+                val categories = shown.categories
+                if (categories != null) {
+                    if (join != null && favoriteTitle == null) HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Category") },
+                        trailingIcon = { Icon(LurkerIcons.ChevronRight, contentDescription = null) },
+                        onClick = { picksCategory = true },
+                    )
+                }
                 // The notification ladder (lurker#1087), the same rungs the buffer's info page lists.
                 if (notifyScope != null) {
-                    if (join != null && favoriteTitle == null) HorizontalDivider()
+                    if (join != null && favoriteTitle == null && categories == null) HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text("Notifications") },
                         trailingIcon = { Icon(LurkerIcons.ChevronRight, contentDescription = null) },
@@ -902,7 +1094,7 @@ private fun RowWithMenu(
                 }
                 // Under its own divider, so a destructive action is set apart from the items above
                 // rather than a thumb-slip from them.
-                if (join != null || favoriteTitle != null || notifyScope != null) HorizontalDivider()
+                if (join != null || favoriteTitle != null || categories != null || notifyScope != null) HorizontalDivider()
                 DropdownMenuItem(
                     text = { Text(shown.closeTitle) },
                     colors = destructive,
@@ -921,7 +1113,10 @@ private const val MENU_LABEL = "show actions"
 
 // MARK: - Previews
 
-/** A populated account: two networks (one down), Friends with a name collision, pins, a draft. */
+/**
+ * A populated account: two networks (one down and folded), Friends with a name collision, a
+ * category, pins, a draft.
+ */
 private fun previewState(): ChatState {
     fun channel(networkId: Int, target: String, unread: Int = 0, highlights: Int = 0, joined: Boolean = true) =
         Buffer(networkId, target, BufferKind.Channel, unread = unread, highlights = highlights, joined = joined)
@@ -951,6 +1146,12 @@ private fun previewState(): ChatState {
             FavoriteEntry(networkId = 2, target = "alice", bufferId = 11),
             FavoriteEntry(networkId = 1, target = "#lurker", bufferId = 12),
         ),
+        categories = listOf(
+            BufferCategory(id = 5, name = "Work", buffers = listOf(FavoriteEntry(networkId = 1, target = "#android", bufferId = 13))),
+        ),
+        categoriesKnown = true,
+        foldedNetworks = setOf(2),
+        networkFoldKnown = true,
         peerPresence = mapOf(1 to mapOf("alice" to PresenceState.Online, "bob" to PresenceState.Away)),
         pinned = mapOf(1 to listOf("#swift")),
         drafts = mapOf(BufferKey(1, "#android").id to ComposerDraft(body = "half a thought")),

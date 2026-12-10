@@ -15,6 +15,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Icon
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -102,6 +108,12 @@ internal object RosterMetrics {
 
     /** A network header's status dot. */
     val dot: Dp = 7.dp
+
+    /** A header's fold chevron. */
+    val chevron: Dp = 18.dp
+
+    /** How far a header's fold target reaches past its chevron, toward the title. */
+    val foldReach: Dp = 24.dp
 
     /**
      * [inset] to a dotted header's content: the dot centred on the spine, so the tree reads as
@@ -241,9 +253,13 @@ internal fun BufferRow(
  * list. It shows the network's state as a dot, and in words when it isn't connected.
  *
  * Every header after the first draws the rule that separates it from the group above. [gestures]
- * covers the header's own row and not the rule, and only a header with a log is handed any: the
- * Friends and Favorites headers lead nowhere, and a press that lights up and does nothing reads as
- * broken.
+ * covers the header's own row and not the rule: a network's opens its log, any other's folds its
+ * group, and a header that does neither is handed none — a press that lights up and does nothing
+ * reads as broken.
+ *
+ * A header that folds draws a chevron at its trailing edge. On a network's header the chevron is
+ * its own target ([onFold]), since the header's tap is the log's; TalkBack gets the fold as an
+ * action on the header either way.
  */
 @Composable
 internal fun RosterHeader(
@@ -251,6 +267,7 @@ internal fun RosterHeader(
     isOpen: Boolean,
     modifier: Modifier = Modifier,
     gestures: Modifier = Modifier,
+    onFold: (() -> Unit)? = null,
 ) {
     val colors = LurkerTheme.colors
     val style = rosterTextStyle()
@@ -273,16 +290,29 @@ internal fun RosterHeader(
                 .semantics {
                     heading()
                     contentDescription = description
+                    if (header.fold != null) {
+                        stateDescription = if (header.folded) "Collapsed" else "Expanded"
+                        if (onFold != null) {
+                            customActions = listOf(
+                                CustomAccessibilityAction(BufferListModel.foldLabel(header)) {
+                                    onFold()
+                                    true
+                                },
+                            )
+                        }
+                    }
                 },
             contentAlignment = Alignment.CenterStart,
         ) {
             val light = header.light
+            val folds = header.fold != null
             Row(
                 Modifier
                     // A dot sits on the spine below it; a header without one starts at the inset.
                     .padding(
                         start = RosterMetrics.inset + if (light == null) 0.dp else RosterMetrics.dotLead,
-                        end = RosterMetrics.inset,
+                        // Clear of the chevron, which is drawn over this row's trailing edge.
+                        end = RosterMetrics.inset + if (folds) RosterMetrics.chevron + 10.dp else 0.dp,
                     )
                     .padding(vertical = RosterMetrics.textPadding)
                     .clearAndSetSemantics {},
@@ -312,6 +342,27 @@ internal fun RosterHeader(
                 } else if (unread > 0) {
                     Spacer(Modifier.width(10.dp))
                     Text(unread.toString(), style = style, color = colors.signal(signal) ?: colors.accent, maxLines = 1)
+                }
+            }
+            if (folds) {
+                // Over the row and as tall as it, so the target is the header's whole height.
+                // Silent: the header carries the fold for TalkBack.
+                Box(Modifier.matchParentSize().clearAndSetSemantics {}, contentAlignment = Alignment.CenterEnd) {
+                    Box(
+                        Modifier
+                            .fillMaxHeight()
+                            // Its own target only where the header's tap is taken by the log.
+                            .then(if (onFold != null && log != null) Modifier.clickable(role = Role.Button, onClick = onFold) else Modifier)
+                            .padding(start = RosterMetrics.foldReach, end = RosterMetrics.inset),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (header.folded) LurkerIcons.ChevronRight else LurkerIcons.KeyboardArrowDown,
+                            contentDescription = null,
+                            modifier = Modifier.size(RosterMetrics.chevron),
+                            tint = colors.fgMuted,
+                        )
+                    }
                 }
             }
         }

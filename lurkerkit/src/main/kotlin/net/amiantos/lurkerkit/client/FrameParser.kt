@@ -17,7 +17,11 @@ import net.amiantos.lurkerkit.model.ConnectionState
 import net.amiantos.lurkerkit.model.DraftEntry
 import net.amiantos.lurkerkit.model.DraftReply
 import net.amiantos.lurkerkit.model.EventType
+import net.amiantos.lurkerkit.model.BufferCategory
+import net.amiantos.lurkerkit.model.CategoryEntry
 import net.amiantos.lurkerkit.model.FavoriteEntry
+import net.amiantos.lurkerkit.model.SectionFolds
+import net.amiantos.lurkerkit.model.SidebarSection
 import net.amiantos.lurkerkit.model.FeedCursor
 import net.amiantos.lurkerkit.model.FeedReaction
 import net.amiantos.lurkerkit.model.HighlightItem
@@ -144,6 +148,45 @@ internal object FrameParser {
                         )
                     },
                 )
+            "categories-changed" -> {
+                // Every category whole, replace wholesale, as `favorites-changed` is. An entry
+                // without an id can't be addressed by any command, so it isn't kept.
+                // Nor a second one under an id already taken: the list keys its sections by id.
+                val seen = mutableSetOf<Int>()
+                val categories = obj.objects("categories").mapNotNull { category ->
+                    val id = category.intOrNull("id") ?: return@mapNotNull null
+                    if (!seen.add(id)) return@mapNotNull null
+                    BufferCategory(
+                        id = id,
+                        name = category.string("name"),
+                        collapsed = category.bool("collapsed"),
+                        buffers = category.objects("buffers").map { entry ->
+                            CategoryEntry(
+                                networkId = entry.int("networkId"),
+                                target = entry.string("target"),
+                                bufferId = entry.int("bufferId"),
+                            )
+                        },
+                    )
+                }
+                // ⚠ Optional reads: a frame that doesn't state a section's fold leaves it alone,
+                // and `bool` would turn that silence into "open".
+                val sections = obj["sections"] as? JsonObject
+                fun folded(section: SidebarSection): Boolean? =
+                    (sections?.get(section.rawValue) as? JsonObject)?.boolOrNull("collapsed")
+                return ServerFrame.CategoriesChanged(
+                    categories,
+                    sections = SectionFolds(
+                        friends = folded(SidebarSection.Friends), favorites = folded(SidebarSection.Favorites),
+                    ),
+                )
+            }
+            "network-collapsed-changed" -> {
+                // Both fields or nothing: a frame missing its boolean says nothing about the fold.
+                val networkId = obj.intOrNull("networkId") ?: return ServerFrame.Ignored
+                val collapsed = obj.boolOrNull("collapsed") ?: return ServerFrame.Ignored
+                return ServerFrame.NetworkCollapsedChanged(networkId = networkId, collapsed = collapsed)
+            }
             "draft-snapshot" ->
                 return ServerFrame.DraftSnapshot(obj.objects("drafts").mapNotNull(::parseDraftEntry))
             "draft-updated" ->
@@ -712,6 +755,7 @@ internal object FrameParser {
                 notifyAlways = parseChannelNotify(network["channelNotify"]),
                 away = parseAwayState(network["away"]),
                 pinned = network.strings("pinned") ?: emptyList(),
+                collapsed = network.boolOrNull("collapsed"),
                 dccChats = nonEmptyStrings(network["dccChats"]),
                 dccChatOffers = nonEmptyStrings(network["dccChatOffers"]),
                 tagSupport = tagSupport(network),

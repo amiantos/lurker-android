@@ -80,6 +80,20 @@ internal fun JsonObject.bool(key: String, fallback: Boolean = false): Boolean {
     }
 }
 
+/** [bool] without a fallback: null when the field is absent or isn't a boolean. */
+internal fun JsonObject.boolOrNull(key: String): Boolean? {
+    val literal = literal(key) ?: return null
+    return when (literal.content) {
+        "true" -> true
+        "false" -> false
+        else -> when (integer(literal)) {
+            0L -> false
+            1L -> true
+            else -> null
+        }
+    }
+}
+
 /**
  * An unquoted literal as an integer, the way an `NSNumber` casts to `Int`: a boolean is 1 or 0,
  * and a number is itself when it is whole (`3`, `3.0`, `1e3`) and in range. `1.5` is nothing.

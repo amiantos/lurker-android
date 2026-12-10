@@ -5,6 +5,7 @@ package net.amiantos.lurker.ui.list
 
 import net.amiantos.lurkerkit.client.Incompatibility
 import net.amiantos.lurkerkit.model.Buffer
+import net.amiantos.lurkerkit.model.BufferCategory
 import net.amiantos.lurkerkit.model.BufferKey
 import net.amiantos.lurkerkit.model.BufferKind
 import net.amiantos.lurkerkit.model.BufferListPlaceholder
@@ -18,6 +19,7 @@ import net.amiantos.lurkerkit.model.Network
 import net.amiantos.lurkerkit.model.NotifyLadder
 import net.amiantos.lurkerkit.model.NotifyRung
 import net.amiantos.lurkerkit.model.PresenceState
+import net.amiantos.lurkerkit.model.SidebarSection
 import net.amiantos.lurkerkit.model.StatusLight
 import net.amiantos.lurkerkit.store.ChatState
 import net.amiantos.lurkerkit.store.SocketStatus
@@ -66,7 +68,15 @@ class BufferListModelTest {
         connection: SocketStatus = SocketStatus.Connected,
         reachable: Boolean = true,
         backlogComplete: Boolean = true,
+        categories: List<BufferCategory>? = null,
+        foldedSections: Set<SidebarSection> = emptySet(),
+        foldedNetworks: Set<Int>? = null,
     ) = ChatState(
+        categories = categories.orEmpty(),
+        categoriesKnown = categories != null,
+        foldedSections = foldedSections,
+        foldedNetworks = foldedNetworks.orEmpty(),
+        networkFoldKnown = foldedNetworks != null,
         connection = connection,
         reachable = reachable,
         snapshotSinceOpen = true,
@@ -378,11 +388,11 @@ class BufferListModelTest {
 
     @Test
     fun noHintsWithOneNetwork() {
-        val rows = BufferListModel.addNetworkHints(
-            mapOf(1 to "l"),
-            listOf(Row(buffer(1, "alice"), networkName = "Libera"), Row(buffer(1, "alice"), networkName = "Libera")),
-        )
-        assertTrue(rows.all { it.networkHint == null })
+        val rows = listOf(Row(buffer(1, "alice"), networkName = "Libera"), Row(buffer(1, "alice"), networkName = "Libera"))
+        val abbreviations = mapOf(1 to "l")
+        val colliding = BufferListModel.collidingNames(abbreviations, rows)
+        assertTrue(colliding.isEmpty())
+        assertTrue(BufferListModel.addNetworkHints(abbreviations, colliding, rows).all { it.networkHint == null })
     }
 
     // MARK: - Rows
@@ -738,8 +748,221 @@ class BufferListModelTest {
             Row(buffer(2, "bob"), networkName = "OFTC"),
         )
         assertEquals(listOf("Alice Liddell", "Alice Liddell", "bob"), rows.map(BufferListModel::printedName))
-        val hinted = BufferListModel.addNetworkHints(mapOf(1 to "l", 2 to "o"), rows)
+        val abbreviations = mapOf(1 to "l", 2 to "o")
+        val hinted = BufferListModel.addNetworkHints(abbreviations, BufferListModel.collidingNames(abbreviations, rows), rows)
         assertEquals(listOf("l", "o", null), hinted.map { it.networkHint })
         assertTrue(BufferListModel.rowDescription(rows[0]).startsWith("Alice Liddell, Libera"))
+    }
+
+    // MARK: - Categories (lurker#1531)
+
+    private fun entry(networkId: Int, target: String, bufferId: Int) = favorite(networkId, target, bufferId)
+
+    private val work = BufferCategory(id = 5, name = "Work", buffers = listOf(entry(1, "#ops", 21), entry(1, "bob", 22)))
+
+    @Test
+    fun aCategoryTakesItsRowsOutOfTheirNetworksAndSitsUnderFavorites() {
+        val sections = sections(
+            state(
+                buffers = listOf(server(1), buffer(1, "#lurker"), buffer(1, "#ops"), buffer(1, "bob"), buffer(1, "#fav")),
+                favorites = listOf(favorite(1, "#fav", 10)),
+                categories = listOf(work, BufferCategory(id = 6, name = "Empty")),
+            ),
+        )
+        assertEquals(
+            listOf(SectionId.Favorites, SectionId.Category(5), SectionId.Category(6), SectionId.Network(1)),
+            sections.map { it.id },
+        )
+        assertEquals(listOf("#ops", "bob"), sections.section(SectionId.Category(5)).names())
+        assertEquals(listOf("#lurker"), sections.section(SectionId.Network(1)).names())
+        // An empty one keeps its header: it is where you'd rename or delete it.
+        val empty = sections.section(SectionId.Category(6))
+        assertTrue(empty.rows.isEmpty())
+        assertEquals(6, empty.header.categoryId)
+        assertEquals("cat:6|${ItemId.HEADER_KEY}", empty.headerItem.lazyKey)
+    }
+
+    @Test
+    fun aCategoryEntryWhoseBufferHasNotArrivedHasNoRow() {
+        val sections = sections(state(buffers = listOf(server(1), buffer(1, "#ops")), categories = listOf(work)))
+        assertEquals(listOf("#ops"), sections.section(SectionId.Category(5)).names())
+    }
+
+    @Test
+    fun anEmptyCategoryAloneIsNotABuffer() {
+        val inputs = BufferListInputs.of(state(networks = emptyList(), categories = listOf(BufferCategory(id = 6, name = "Empty"))))
+        val built = BufferListModel.buildSections(inputs)
+        assertEquals(1, built.size)
+        assertEquals(BufferListPlaceholder.NoNetworks, BufferListModel.placeholder(inputs, built, draws = true))
+    }
+
+    @Test
+    fun hintsArePooledAcrossFavoritesAndCategories() {
+        val sections = sections(
+            state(
+                networks = listOf(network(1, "Libera"), network(2, "OFTC")),
+                buffers = listOf(buffer(1, "#x"), buffer(2, "#x")),
+                favorites = listOf(favorite(1, "#x", 1)),
+                categories = listOf(BufferCategory(id = 5, name = "Work", buffers = listOf(entry(2, "#x", 2)))),
+            ),
+        )
+        assertEquals("l", sections.section(SectionId.Favorites).rows.single().networkHint)
+        assertEquals("o", sections.section(SectionId.Category(5)).rows.single().networkHint)
+    }
+
+    // MARK: - Folding (lurker#1432)
+
+    @Test
+    fun aFoldedGroupListsOnlyWhatIsNewAndWhatIsOpen() {
+        val ignores = IgnoreSet(byNetwork = mapOf(1 to listOf(IgnoreRule(id = 1, channels = listOf("#muted"), levels = listOf("NOUNREAD")))))
+        val state = state(
+            buffers = listOf(
+                server(1), buffer(1, "#quiet"), buffer(1, "#new", unread = 2), buffer(1, "#pinned", highlights = 1, unread = 1),
+                buffer(1, "#muted", unread = 9), buffer(1, "#open"),
+            ),
+            pinned = mapOf(1 to listOf("#pinned", "#quiet")),
+            ignores = ignores,
+            foldedNetworks = setOf(1),
+        )
+        val folded = BufferListModel.buildSections(BufferListInputs.of(state), openKeyId = BufferKey(1, "#open").id)
+            .section(SectionId.Network(1))
+        assertTrue(folded.header.folded)
+        // A muted channel's plain unread doesn't list it; the open buffer is listed with nothing new.
+        assertEquals(listOf("#pinned", "#new", "#open"), folded.names())
+        assertFalse("one run, no pinned break", folded.hasPinBreak)
+        assertEquals(TreeGuide.Elbow, folded.rows.last().guide)
+        // On a phone nothing is open beside the list.
+        assertEquals(listOf("#pinned", "#new"), sections(state).section(SectionId.Network(1)).names())
+        // The header is still the way into the log.
+        assertNotNull(folded.header.log)
+    }
+
+    @Test
+    fun aFoldIsOfferedOnlyWhereTheServerHasStatedIt() {
+        val buffers = listOf(server(1), buffer(1, "#a"), buffer(1, "#fav"))
+        val favorites = listOf(favorite(1, "#fav", 10))
+        val old = sections(state(buffers = buffers, favorites = favorites))
+        assertTrue(old.all { it.header.fold == null && !it.header.folded })
+
+        val current = sections(
+            state(
+                buffers = buffers, favorites = favorites, categories = listOf(work.copy(collapsed = true)),
+                foldedSections = setOf(SidebarSection.Favorites), foldedNetworks = emptySet(),
+            ),
+        )
+        assertEquals(FoldTarget.BuiltIn(SidebarSection.Favorites), current.section(SectionId.Favorites).header.fold)
+        assertTrue(current.section(SectionId.Favorites).header.folded)
+        assertTrue(current.section(SectionId.Favorites).rows.isEmpty())
+        assertEquals(FoldTarget.Category(5), current.section(SectionId.Category(5)).header.fold)
+        assertTrue(current.section(SectionId.Category(5)).header.folded)
+        assertEquals(FoldTarget.Network(1), current.section(SectionId.Network(1)).header.fold)
+        assertFalse(current.section(SectionId.Network(1)).header.folded)
+    }
+
+    @Test
+    fun aFoldFrameIsNotDroppedAsADuplicate() {
+        val base = state(buffers = listOf(server(1)), categories = emptyList(), foldedNetworks = emptySet())
+        val a = BufferListInputs.of(base)
+        assertTrue(BufferListInputs.same(a, BufferListInputs.of(base.copy())))
+        assertFalse(BufferListInputs.same(a, BufferListInputs.of(base.copy(foldedNetworks = setOf(1)))))
+        assertFalse(BufferListInputs.same(a, BufferListInputs.of(base.copy(foldedSections = setOf(SidebarSection.Friends)))))
+        assertFalse(BufferListInputs.same(a, BufferListInputs.of(base.copy(categories = listOf(work)))))
+        assertFalse(BufferListInputs.same(a, BufferListInputs.of(base.copy(categoriesKnown = false))))
+        assertFalse(BufferListInputs.same(a, BufferListInputs.of(base.copy(networkFoldKnown = false))))
+    }
+
+    // MARK: - Dragging in a category
+
+    private val three = BufferCategory(
+        id = 5, name = "Work", buffers = listOf(entry(1, "#a", 1), entry(1, "#gone", 2), entry(1, "#b", 3), entry(1, "#c", 4)),
+    )
+    private val threeBuffers = listOf(server(1), buffer(1, "#a"), buffer(1, "#b"), buffer(1, "#c"))
+
+    @Test
+    fun aDropInACategorySendsThatCategorysWholeOrder() {
+        val categories = listOf(three)
+        val built = sections(state(buffers = threeBuffers, categories = categories))
+        val session = DragSession.begin(built, SectionId.Category(5), BufferKey(1, "#c").id, emptyList(), categories)!!
+        val moved = session.moved(BufferKey(1, "#c").id, BufferKey(1, "#a").id)
+        assertEquals(listOf("#c", "#a", "#b"), moved.rendered().section(SectionId.Category(5)).names())
+        // The entry with no row keeps its slot.
+        assertEquals(listOf(4, 2, 1, 3), moved.categoryDropOrder(categories, emptyMap()))
+        assertNull("not a favorites drop", moved.dropOrder(emptyList(), optimistic = null))
+        // Its order moved on another device while the row was in the air.
+        val elsewhere = listOf(three.copy(buffers = three.buffers.reversed()))
+        assertNull(moved.categoryDropOrder(elsewhere, emptyMap()))
+        // A fold or a rename moves no row.
+        assertEquals(
+            listOf(4, 2, 1, 3),
+            moved.categoryDropOrder(listOf(three.copy(name = "Office", collapsed = true)), emptyMap()),
+        )
+    }
+
+    @Test
+    fun aDroppedOrderIsShadowedPerCategoryUntilItsEcho() {
+        val other = BufferCategory(id = 6, name = "Side", buffers = listOf(entry(1, "#x", 7), entry(1, "#y", 8)))
+        val categories = listOf(three, other)
+        val drops = mapOf(
+            5 to CategoryDrop(bufferIds = listOf(4, 2, 1, 3), storedIds = listOf(1, 2, 3, 4), burstAtDrop = 1),
+            6 to CategoryDrop(bufferIds = listOf(8, 7), storedIds = listOf(7, 8), burstAtDrop = 1),
+        )
+        val shadowed = BufferListModel.orderedCategories(categories, drops)
+        assertEquals(listOf(4, 2, 1, 3), shadowed[0].buffers.map { it.bufferId })
+        assertEquals(listOf(8, 7), shadowed[1].buffers.map { it.bufferId })
+        // A fold elsewhere releases nothing; the echo of one category releases only its own.
+        val folded = listOf(three.copy(collapsed = true), other)
+        assertEquals(drops, BufferListModel.currentDrops(drops, folded, burstGeneration = 1))
+        val echoed = listOf(three.copy(buffers = shadowed[0].buffers), other)
+        assertEquals(setOf(6), BufferListModel.currentDrops(drops, echoed, burstGeneration = 1).keys)
+        assertEquals(listOf(4, 2, 1, 3), BufferListModel.orderedCategories(echoed, drops)[0].buffers.map { it.bufferId })
+        // A new burst releases them all.
+        assertTrue(BufferListModel.currentDrops(drops, categories, burstGeneration = 2).isEmpty())
+    }
+
+    @Test
+    fun aFoldedGroupDoesNotDrag() {
+        val categories = listOf(three.copy(collapsed = true))
+        val built = sections(state(buffers = listOf(server(1), buffer(1, "#a", unread = 1), buffer(1, "#b", unread = 1)), categories = categories))
+        val section = built.section(SectionId.Category(5))
+        assertFalse(section.reorderable)
+        assertNull(DragSession.begin(built, SectionId.Category(5), BufferKey(1, "#a").id, emptyList(), categories))
+    }
+
+    // MARK: - Category menus
+
+    @Test
+    fun theRowMenuListsCategoriesOnlyWhereTheServerHasThem() {
+        val ops = buffer(1, "#ops")
+        assertNull(BufferListModel.rowMenu(state(buffers = listOf(ops)), ops)!!.categories)
+        val side = BufferCategory(id = 6, name = "Side")
+        val menu = BufferListModel.rowMenu(state(buffers = listOf(ops), categories = listOf(work, side)), ops)!!
+        assertEquals(
+            listOf(CategoryChoice(5, "Work", current = true), CategoryChoice(6, "Side", current = false)),
+            menu.categories,
+        )
+        assertEquals("Work", menu.currentCategory?.name)
+        val none = BufferListModel.rowMenu(state(buffers = listOf(ops), categories = emptyList()), ops)!!
+        assertEquals(emptyList<CategoryChoice>(), none.categories)
+        assertNull(none.currentCategory)
+    }
+
+    @Test
+    fun aCategoryNameIsUsableUnlessEmptyUnchangedTooLongOrTaken() {
+        val side = BufferCategory(id = 6, name = "Side Projects")
+        val categories = listOf(work, side)
+        fun check(text: String, renaming: BufferCategory? = null) = BufferListModel.checkCategoryName(text, categories, renaming)
+        assertEquals(CategoryNameCheck("Night Work", problem = null, canConfirm = true), check("  Night   Work "))
+        assertFalse(check("  ").canConfirm)
+        assertNull(check("  ").problem)
+        assertEquals("There is already a category named Side Projects.", check("side projects").problem)
+        assertFalse(check("side projects").canConfirm)
+        // Its own name: unchanged is nothing to do, another case is a rename.
+        assertFalse(check("Work", renaming = work).canConfirm)
+        assertNull(check("Work", renaming = work).problem)
+        assertTrue(check("WORK", renaming = work).canConfirm)
+        assertFalse(check("Side Projects", renaming = work).canConfirm)
+        // Counted as the server counts: an emoji is two.
+        assertTrue(check("🎉".repeat(32)).canConfirm)
+        assertEquals("A name is 64 characters at most.", check("🎉".repeat(33)).problem)
     }
 }
