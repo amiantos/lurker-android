@@ -7,7 +7,9 @@ import net.amiantos.lurkerkit.model.Buffer
 import net.amiantos.lurkerkit.model.ChannelModeState
 import net.amiantos.lurkerkit.model.ConnectionState
 import net.amiantos.lurkerkit.model.DraftEntry
+import net.amiantos.lurkerkit.model.BufferCategory
 import net.amiantos.lurkerkit.model.FavoriteEntry
+import net.amiantos.lurkerkit.model.SectionFolds
 import net.amiantos.lurkerkit.model.IgnoreRule
 import net.amiantos.lurkerkit.model.Member
 import net.amiantos.lurkerkit.model.Message
@@ -302,6 +304,25 @@ internal sealed interface ServerFrame {
      * store simply replaces what it held.
      */
     data class FavoritesChanged(val favorites: List<FavoriteEntry>) : ServerFrame
+
+    /**
+     * WS `categories-changed` (2.9.0): every custom category, in sidebar order, each with its
+     * buffers in order. Sent in the connect burst and whole after each change, so the store
+     * replaces what it held. No frame at all is an older server, and no categories.
+     *
+     * `sections` is the built-in sections' folds from the same frame; a side it didn't state is
+     * left as it is.
+     */
+    data class CategoriesChanged(
+        val categories: List<BufferCategory>,
+        val sections: SectionFolds = SectionFolds.unstated,
+    ) : ServerFrame
+
+    /**
+     * WS `network-collapsed-changed`: one network was folded to its header or opened again
+     * (lurker#1432), on any of the account's devices. View state only.
+     */
+    data class NetworkCollapsedChanged(val networkId: Int, val collapsed: Boolean) : ServerFrame
 
     /**
      * WS `bookmark-updated`: a message was saved or unsaved, on any of the account's
@@ -735,6 +756,12 @@ internal data class NetworkSnapshot(
      * closed.
      */
     val pinned: List<String> = emptyList(),
+    /**
+     * Whether the buffer list folds this network down to its header (lurker#1432): the
+     * connect-time seed for what `network-collapsed-changed` then replaces. Null from a server
+     * that predates the fold and says nothing.
+     */
+    val collapsed: Boolean? = null,
     /**
      * Peers with a live DCC chat on this network (lurker#270) — listed for a disconnected
      * network too, because a chat's socket outlives the IRC link.

@@ -54,7 +54,11 @@ import net.amiantos.lurkerkit.model.ComposerDraft
 import net.amiantos.lurkerkit.model.DccChat
 import net.amiantos.lurkerkit.model.DraftSync
 import net.amiantos.lurkerkit.model.Drafts
+import net.amiantos.lurkerkit.model.BufferCategory
+import net.amiantos.lurkerkit.model.CategoryWrite
 import net.amiantos.lurkerkit.model.FavoriteEntry
+import net.amiantos.lurkerkit.model.SectionFolds
+import net.amiantos.lurkerkit.model.SidebarSection
 import net.amiantos.lurkerkit.model.FeedAnswer
 import net.amiantos.lurkerkit.model.FeedCursor
 import net.amiantos.lurkerkit.model.HighlightsPage
@@ -1619,6 +1623,10 @@ class ChatViewModel(
             // Same latch, same reason: `/relay` with no arguments is a claim about which bots are
             // marked, and an empty set mid-burst would answer "none" for a network that has some.
             relayBots = if (store.state.backlogComplete) store.state.relayBots else null,
+            // `/category` finds a name, or finds it taken, in these. Null until the server has
+            // sent them, which a server that predates categories never does: its silence is
+            // not an empty list, and a receipt there would be for nothing.
+            categories = if (store.state.categoriesKnown) store.state.categories else null,
             // `/quiet` and the mode shortcuts read the network's vocabulary; null until its burst
             // ends, which the parser reads as unknown rather than as the RFC defaults.
             modeSpec = key.networkId?.let { store.state.networks[it]?.modeSpec },
@@ -1830,6 +1838,7 @@ class ChatViewModel(
                         effect.receipt,
                         key,
                     )
+                is CommandEffect.Category -> report(writeCategory(effect.write), effect.receipt, key)
                 is CommandEffect.DccChat ->
                     dcc(key) { networkId ->
                         openDccChat(networkId = networkId, nick = effect.nick, passive = effect.passive)
@@ -2627,6 +2636,60 @@ class ChatViewModel(
      * False when it went nowhere, and then no echo is coming to settle a drop (sweep L29).
      */
     fun reorderFavorites(bufferIds: List<Int>): Boolean = canWrite && client.reorderFavorites(bufferIds = bufferIds)
+
+    // MARK: - Categories and folding (lurker#1531, lurker#1432)
+
+    val categories: List<BufferCategory> get() = store.state.categories
+
+    /**
+     * One change to the user's categories. Nothing changes here until the server's
+     * `categories-changed` lands. False when it went nowhere, and then nothing is coming.
+     */
+    fun writeCategory(write: CategoryWrite): Boolean {
+        if (!canWrite) return false
+        // The buffer's id rides along when the store has one, as the web sends it.
+        val key = when (write) {
+            is CategoryWrite.Create -> write.placing
+            is CategoryWrite.Place -> write.key
+            else -> null
+        }
+        return client.writeCategory(write, bufferId = key?.let { store.state.buffers[it.id]?.bufferId })
+    }
+
+    /**
+     * Fold a category to its header or open it. Drawn at once, as the web does, so the tap
+     * doesn't wait on the round trip; the server's echo settles it. False when it went
+     * nowhere, and then nothing moves.
+     */
+    fun setCategoryCollapsed(id: Int, collapsed: Boolean): Boolean {
+        if (!canWrite || !client.setCategoryCollapsed(id = id, collapsed = collapsed)) return false
+        val categories = store.state.categories
+        if (categories.none { it.id == id }) return true
+        store.apply(
+            ServerFrame.CategoriesChanged(
+                categories.map { if (it.id == id) it.copy(collapsed = collapsed) else it },
+            ),
+        )
+        return true
+    }
+
+    /** The same for Friends or Favorites. */
+    fun setSectionCollapsed(section: SidebarSection, collapsed: Boolean): Boolean {
+        if (!canWrite || !client.setSectionCollapsed(section, collapsed = collapsed)) return false
+        val folds = SectionFolds(
+            friends = if (section == SidebarSection.Friends) collapsed else null,
+            favorites = if (section == SidebarSection.Favorites) collapsed else null,
+        )
+        store.apply(ServerFrame.CategoriesChanged(store.state.categories, sections = folds))
+        return true
+    }
+
+    /** The same for a network. */
+    fun setNetworkCollapsed(networkId: Int, collapsed: Boolean): Boolean {
+        if (!canWrite || !client.setNetworkCollapsed(networkId = networkId, collapsed = collapsed)) return false
+        store.apply(ServerFrame.NetworkCollapsedChanged(networkId = networkId, collapsed = collapsed))
+        return true
+    }
 
     fun clearError() {
         store.clearError()

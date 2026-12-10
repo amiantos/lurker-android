@@ -5,10 +5,12 @@ package net.amiantos.lurker.ui.list
 
 import net.amiantos.lurker.ui.shell.StatusTitle
 import net.amiantos.lurkerkit.model.Buffer
+import net.amiantos.lurkerkit.model.BufferCategory
 import net.amiantos.lurkerkit.model.BufferKey
 import net.amiantos.lurkerkit.model.BufferKind
 import net.amiantos.lurkerkit.model.BufferListPlaceholder
 import net.amiantos.lurkerkit.model.BufferOrder
+import net.amiantos.lurkerkit.model.CategoryEntry
 import net.amiantos.lurkerkit.model.ConnectionState
 import net.amiantos.lurkerkit.model.FavoriteEntry
 import net.amiantos.lurkerkit.model.FavoriteOrder
@@ -20,6 +22,8 @@ import net.amiantos.lurkerkit.model.NotifyLadder
 import net.amiantos.lurkerkit.model.NotifyRung
 import net.amiantos.lurkerkit.model.PresenceState
 import net.amiantos.lurkerkit.model.Settings
+import net.amiantos.lurkerkit.model.SidebarFold
+import net.amiantos.lurkerkit.model.SidebarSection
 import net.amiantos.lurkerkit.model.UserMetadataSet
 import net.amiantos.lurkerkit.model.StatusLight
 import net.amiantos.lurkerkit.model.notifyRung
@@ -35,9 +39,10 @@ import net.amiantos.lurkerkit.store.SocketStatus
  * screen (`BufferListScreen`) owns only what is genuinely view state — the burst latch, the live
  * drag, the optimistic favorites order — and hands it in.
  *
- * Drawn as the web sidebar's tree: Friends, Favorites, then each network, every group an uppercase
- * header over `├─`/`└─` rows. A network's header is its server log (the web's shape), so a network
- * has no "Server" row.
+ * Drawn as the web sidebar's tree: Friends, Favorites, the custom categories, then each network,
+ * every group an uppercase header over `├─`/`└─` rows. A network's header is its server log (the
+ * web's shape), so a network has no "Server" row. Every header carries a chevron that folds its
+ * group down to the rows with something new.
  */
 
 /**
@@ -55,11 +60,11 @@ import net.amiantos.lurkerkit.store.SocketStatus
 sealed interface SectionId {
     /**
      * Whether these rows can be dragged into a new order (lurker-ios#53). Friends and Favorites,
-     * the two views of the server's one global favorites order (lurker#721) — not the networks,
-     * which are the same sorted list this screen has always shown; a drag there would be undone by
-     * the next rebuild.
+     * the two views of the server's one global favorites order (lurker#721), and a category, whose
+     * order is its own — not the networks, which are the same sorted list this screen has always
+     * shown; a drag there would be undone by the next rebuild.
      */
-    val reorderable: Boolean get() = this == Friends || this == Favorites
+    val reorderable: Boolean get() = this == Friends || this == Favorites || this is Category
 
     /**
      * The section's part of an item's `LazyColumn` key. Never contains `|`, which is what lets
@@ -75,6 +80,11 @@ sealed interface SectionId {
         override val token: String get() = "favorites"
     }
 
+    /** A custom category (lurker#1531), by its server id. */
+    data class Category(val categoryId: Int) : SectionId {
+        override val token: String get() = "cat:$categoryId"
+    }
+
     /** A network's group: its header (the server log), its pinned buffers, then the rest. */
     data class Network(val networkId: Int) : SectionId {
         override val token: String get() = "net:$networkId"
@@ -84,6 +94,15 @@ sealed interface SectionId {
     data class Unrostered(val networkId: Int) : SectionId {
         override val token: String get() = "unrostered:$networkId"
     }
+}
+
+/** What a header's chevron folds: each has its own verb on the wire. */
+sealed interface FoldTarget {
+    data class BuiltIn(val section: SidebarSection) : FoldTarget
+
+    data class Category(val categoryId: Int) : FoldTarget
+
+    data class Network(val networkId: Int) : FoldTarget
 }
 
 /**
@@ -194,9 +213,16 @@ data class Header(
     /** The network's state in words, only when the network itself isn't connected. */
     val state: String? = null,
     val log: Row? = null,
+    /** What the chevron folds, or null for a group that can't fold and draws none. */
+    val fold: FoldTarget? = null,
+    /** Folded to this header. The group then lists only what `SidebarFold` keeps. */
+    val folded: Boolean = false,
     /** Every header but the first draws the rule between it and the group above. */
     val ruleAbove: Boolean = false,
-)
+) {
+    /** The category this heads, for its menu. */
+    val categoryId: Int? get() = (fold as? FoldTarget.Category)?.categoryId
+}
 
 /** Everything an item can be. The list is one flat sequence of these per group. */
 sealed interface Entry {
@@ -217,6 +243,12 @@ data class Section private constructor(
     val pinnedCount: Int,
 ) {
     val hasPinBreak: Boolean get() = pinnedCount > 0 && pinnedCount < rows.size
+
+    /**
+     * Whether a row here can be dragged. Not while folded: the rows shown then are the ones with
+     * something new, not the order.
+     */
+    val reorderable: Boolean get() = id.reorderable && !header.folded
 
     val headerItem: ItemId get() = ItemId(id, header.log?.buffer?.key?.id ?: ItemId.HEADER_KEY)
 
@@ -347,6 +379,15 @@ class BufferListInputs private constructor(
     /** See [favorites]. */
     val peerPresence: Map<Int, Map<String, PresenceState>>,
     /**
+     * Categories and the folds, for the same reason: their frames move nothing else this screen
+     * reads.
+     */
+    val categories: List<BufferCategory>,
+    val categoriesKnown: Boolean,
+    val foldedSections: Set<SidebarSection>,
+    val foldedNetworks: Set<Int>,
+    val networkFoldKnown: Boolean,
+    /**
      * Muting is an ignore rule (lurker #359), so a mute set on another device moves nothing else
      * on this screen — without this, a badge stays loud until some unrelated change happens to let
      * a rebuild through. Compared by identity (`===` is the right test — see `IgnoreSet`).
@@ -394,6 +435,11 @@ class BufferListInputs private constructor(
             buffers = buffers,
             backlogComplete = backlogComplete,
             favorites = favorites,
+            categories = categories,
+            categoriesKnown = categoriesKnown,
+            foldedSections = foldedSections,
+            foldedNetworks = foldedNetworks,
+            networkFoldKnown = networkFoldKnown,
             peerPresence = peerPresence,
             pinned = pinned,
             ignores = ignores,
@@ -419,6 +465,11 @@ class BufferListInputs private constructor(
                 rosterSettled = state.rosterSettled,
                 favorites = state.favorites,
                 peerPresence = state.peerPresence,
+                categories = state.categories,
+                categoriesKnown = state.categoriesKnown,
+                foldedSections = state.foldedSections,
+                foldedNetworks = state.foldedNetworks,
+                networkFoldKnown = state.networkFoldKnown,
                 ignores = state.ignores,
                 notifyAlways = state.notifyAlways,
                 pinned = state.pinned,
@@ -439,6 +490,11 @@ class BufferListInputs private constructor(
                 a.rosterSettled == b.rosterSettled &&
                 a.favorites == b.favorites &&
                 a.peerPresence == b.peerPresence &&
+                a.categories == b.categories &&
+                a.categoriesKnown == b.categoriesKnown &&
+                a.foldedSections == b.foldedSections &&
+                a.foldedNetworks == b.foldedNetworks &&
+                a.networkFoldKnown == b.networkFoldKnown &&
                 a.ignores === b.ignores &&
                 a.notifyAlways == b.notifyAlways &&
                 a.pinned == b.pinned &&
@@ -465,6 +521,21 @@ data class OptimisticFavorites(
 }
 
 /**
+ * A row order just dropped inside one category, awaiting its echo — what [OptimisticFavorites] is
+ * to a favorites drop. See [BufferListModel.orderedCategories].
+ *
+ * [storedIds] is that one category's order in the store at the drop. Only it is compared: a fold or
+ * a rename, here or elsewhere, moves no row. The screen holds one per category, so a drop in a
+ * second one doesn't let go of the first's.
+ */
+data class CategoryDrop(
+    val bufferIds: List<Int>,
+    val storedIds: List<Int>,
+    /** The burst the drop was made in. A new one releases the shadow. */
+    val burstAtDrop: Int,
+)
+
+/**
  * A live drag in Friends or Favorites (lurker-ios#53): the list as it stood when the row lifted,
  * and the order the finger has made of its group since.
  *
@@ -487,6 +558,12 @@ data class DragSession(
      * [dropOrder].
      */
     val favoritesAtStart: List<FavoriteEntry>,
+    /**
+     * The dragged category's stored order (bufferIds) when the row lifted, for a drag inside one.
+     * Each kind of group is held against its own list: a favorite's drop doesn't care that a
+     * category was folded on another device meanwhile.
+     */
+    val categoryOrderAtStart: List<Int>? = null,
 ) {
     /** What to draw: the frozen list with the dragged group in its live order. */
     fun rendered(): List<Section> = frozen.map { if (it.id == sectionId) it.reordered(liveKeys) else it }
@@ -514,6 +591,7 @@ data class DragSession(
      * goes home, and the list redraws from the current order.
      */
     fun dropOrder(favorites: List<FavoriteEntry>, optimistic: OptimisticFavorites?): List<Int>? {
+        if (sectionId is SectionId.Category) return null
         if (favorites != favoritesAtStart) return null
         // Resolved by KEY: the key is what the drag has carried all along, and the start order is
         // what `visible` means to `FavoriteOrder`.
@@ -523,6 +601,24 @@ data class DragSession(
         return BufferListModel.droppedOrder(favorites, optimistic, visible = startKeys, from = from, to = to)
     }
 
+    /**
+     * The same for a drag inside a category: that category's whole order (bufferIds), or null to
+     * send nothing. Refused if its stored order moved while the row was in the air.
+     *
+     * A category's rows are the same kind of subset of its own stored order (an entry whose buffer
+     * hasn't arrived has a slot and no row), so the drop is mapped the same way.
+     */
+    fun categoryDropOrder(categories: List<BufferCategory>, drops: Map<Int, CategoryDrop>): List<Int>? {
+        val categoryId = (sectionId as? SectionId.Category)?.categoryId ?: return null
+        if (BufferListModel.bufferOrders(categories)[categoryId] != categoryOrderAtStart) return null
+        val from = startKeys.indexOf(draggedKey)
+        val to = liveKeys.indexOf(draggedKey)
+        if (from < 0 || to < 0) return null
+        val entries = BufferListModel.orderedCategories(categories, drops)
+            .firstOrNull { it.id == categoryId }?.buffers ?: return null
+        return BufferListModel.movedIds(entries, visible = startKeys, from = from, to = to)
+    }
+
     companion object {
         /** A drag lifted from [sectionId]'s row [draggedKey], or null if that row can't be dragged. */
         fun begin(
@@ -530,9 +626,11 @@ data class DragSession(
             sectionId: SectionId,
             draggedKey: String,
             favorites: List<FavoriteEntry>,
+            categories: List<BufferCategory> = emptyList(),
         ): DragSession? {
-            if (!sectionId.reorderable) return null
             val section = sections.firstOrNull { it.id == sectionId } ?: return null
+            // Not a network's group, and not a folded one.
+            if (!section.reorderable) return null
             val keys = section.rows.map { it.buffer.key.id }
             if (draggedKey !in keys) return null
             return DragSession(
@@ -542,6 +640,9 @@ data class DragSession(
                 startKeys = keys,
                 liveKeys = keys,
                 favoritesAtStart = favorites,
+                categoryOrderAtStart = (sectionId as? SectionId.Category)?.let {
+                    BufferListModel.bufferOrders(categories)[it.categoryId]
+                },
             )
         }
     }
@@ -573,6 +674,39 @@ data class RowMenu(
     val notifyScope: NotifyLadder.Scope? = null,
     /** The rung it is on, marked in the Notifications submenu. */
     val notifyRung: NotifyRung? = null,
+    /**
+     * The Category submenu (lurker#1531): every category, the one this buffer is in marked. Null on
+     * a server that has never mentioned categories, where every item would be a tap that does
+     * nothing.
+     */
+    val categories: List<CategoryChoice>? = null,
+) {
+    /** The category this buffer is filed in, for "Remove from …". */
+    val currentCategory: CategoryChoice? get() = categories?.firstOrNull { it.current }
+}
+
+/** One category in a row's Category submenu. */
+data class CategoryChoice(val id: Int, val name: String, val current: Boolean)
+
+/** What the category name dialog is for (lurker#1531). */
+sealed interface CategoryPrompt {
+    /**
+     * A new category. With [placing], that buffer is filed in it in the same step; [placingName]
+     * is what the dialog calls it.
+     */
+    data class Create(val placing: BufferKey? = null, val placingName: String? = null) : CategoryPrompt
+
+    /** The category by id, and its name when the dialog opened. */
+    data class Rename(val id: Int, val name: String) : CategoryPrompt
+}
+
+/** A typed category name, judged against the categories as they stand. */
+data class CategoryNameCheck(
+    /** The name as the server will store it. */
+    val name: String,
+    /** Why it can't be used, to show under the field, or null. */
+    val problem: String?,
+    val canConfirm: Boolean,
 )
 
 /** How a count says what's waiting: plain unread, or a mention. Null when nothing is. */
@@ -630,7 +764,13 @@ object BufferListModel {
         // over a full account while a resync runs (a list first composed mid-resync, e.g. after a
         // launch restore kept it off screen for the first burst).
         if (!draws) BufferListPlaceholder.Loading else BufferListPlaceholder.of(
-            hasBuffers = sections.isNotEmpty(),
+            // A category's header alone is not a buffer: an empty one mustn't hide "No networks
+            // yet" from an account whose last network went.
+            // A folded Friends or Favorites has rows it isn't listing, and its header is the
+            // way back to them.
+            hasBuffers = sections.any {
+                it.rows.isNotEmpty() || it.header.log != null || (it.header.folded && it.id !is SectionId.Category)
+            },
             hasNetworks = inputs.networks.isNotEmpty(),
             backlogComplete = inputs.backlogComplete,
         )
@@ -646,7 +786,16 @@ object BufferListModel {
             detail = null,
         )
 
-    fun buildSections(inputs: BufferListInputs, optimistic: OptimisticFavorites? = null): List<Section> {
+    /**
+     * [openKeyId] is the buffer open beside the list, or null when none is (a phone, where the list
+     * is its own screen): a folded group still lists it.
+     */
+    fun buildSections(
+        inputs: BufferListInputs,
+        optimistic: OptimisticFavorites? = null,
+        categoryDrops: Map<Int, CategoryDrop> = emptyMap(),
+        openKeyId: String? = null,
+    ): List<Section> {
         val state = inputs.state
         // Partition the favorites list ONCE — the sections and the roster exclusion both derive
         // from the same two slices, so a future classification change can't update one walk and
@@ -658,9 +807,13 @@ object BufferListModel {
         // it lives, so it's hidden from its network's group rather than printed twice — matching the
         // web, where `isFavoriteBuf` filters favorites out of both the pinned and unpinned halves of
         // every network group.
-        val favoriteKeys = ordered.mapTo(HashSet()) { it.key.id }
+        val placedKeys = ordered.mapTo(HashSet()) { it.key.id }
+        // A category is the same relocation (lurker#1531): its rows leave their networks too.
+        val categories = orderedCategories(inputs.categories, categoryDrops)
+        val rowsByCategory = categories.map { categoryRows(it.buffers, inputs) }
+        for (rows in rowsByCategory) rows.mapTo(placedKeys) { it.buffer.key.id }
 
-        val byNetwork = BufferOrder.byNetwork(state.buffers.values, excluding = favoriteKeys)
+        val byNetwork = BufferOrder.byNetwork(state.buffers.values, excluding = placedKeys)
         // Before the favorites exclusion, because a network whose every open buffer is favorited
         // still exists and still has a log — see `withServerLog`.
         val networksInUse = state.buffers.values.mapNotNullTo(HashSet()) { it.networkId }
@@ -671,8 +824,11 @@ object BufferListModel {
         // measured against every network the user has, not the ones on screen, which is also what
         // the web computes for the same rows (see `NetworkAbbreviation`).
         val abbreviations = NetworkAbbreviation.shortestUniquePrefixes(state.networks.mapValues { it.value.displayName })
-        val friends = addNetworkHints(abbreviations, friendRows(friendEntries, inputs))
-        val favorites = addNetworkHints(abbreviations, favoriteRows(channelEntries, inputs))
+        val friendRows = friendRows(friendEntries, inputs)
+        val favoriteRows = favoriteRows(channelEntries, inputs)
+        val colliding = collidingNames(abbreviations, friendRows + favoriteRows + rowsByCategory.flatten())
+        val friends = addNetworkHints(abbreviations, colliding, friendRows)
+        val favorites = addNetworkHints(abbreviations, colliding, favoriteRows)
         // Friends first, then Favorites — the web sidebar's order (FRIENDS above FAVORITES), and the
         // two are one list on the server, so the halves reading top-to-bottom differently was a
         // needless thing to have to re-learn per client. People also earn the top slot on their
@@ -680,11 +836,38 @@ object BufferListModel {
         //
         // Both are reorderable since lurker#721 — the order is the server's global favorites order,
         // shared with the web client.
+        //
+        // Each folds as a category does, on a server that has said so (`categoriesKnown`): one that
+        // predates the fold would never hear of it.
+        fun builtIn(section: SidebarSection, title: String) = Header(
+            title = title,
+            fold = if (inputs.categoriesKnown) FoldTarget.BuiltIn(section) else null,
+            folded = inputs.categoriesKnown && inputs.foldedSections.contains(section),
+        )
         if (friends.isNotEmpty()) {
-            sections.add(Section.of(id = SectionId.Friends, header = Header(title = "Friends"), rows = friends))
+            sections.add(
+                section(SectionId.Friends, builtIn(SidebarSection.Friends, "Friends"), rows = friends, openKeyId = openKeyId),
+            )
         }
         if (favorites.isNotEmpty()) {
-            sections.add(Section.of(id = SectionId.Favorites, header = Header(title = "Favorites"), rows = favorites))
+            sections.add(
+                section(
+                    SectionId.Favorites, builtIn(SidebarSection.Favorites, "Favorites"),
+                    rows = favorites, openKeyId = openKeyId,
+                ),
+            )
+        }
+        // The categories, in the user's order, under Favorites and above the networks. An empty
+        // one keeps its header: it is where you'd rename or delete it.
+        for ((category, rows) in categories.zip(rowsByCategory)) {
+            sections.add(
+                section(
+                    SectionId.Category(category.id),
+                    Header(title = category.name, fold = FoldTarget.Category(category.id), folded = category.collapsed),
+                    rows = addNetworkHints(abbreviations, colliding, rows),
+                    openKeyId = openKeyId,
+                ),
+            )
         }
 
         // The user's own order, not ours: they arranged their networks on the web, and a phone that
@@ -700,7 +883,8 @@ object BufferListModel {
                 networkId = network.id,
                 networkHasOpenBuffers = networksInUse.contains(network.id),
             )
-            networkSection(SectionId.Network(network.id), network.id, network, buffers, inputs)?.let(sections::add)
+            networkSection(SectionId.Network(network.id), network.id, network, buffers, inputs, openKeyId)
+                ?.let(sections::add)
         }
         // Buffers whose network isn't in the roster yet (snapshot race). Sorted, because a map's
         // order isn't stable from one rebuild to the next.
@@ -714,7 +898,8 @@ object BufferListModel {
                 networkId = networkId,
                 networkHasOpenBuffers = true,
             )
-            networkSection(SectionId.Unrostered(networkId), networkId, null, buffers, inputs)?.let(sections::add)
+            networkSection(SectionId.Unrostered(networkId), networkId, null, buffers, inputs, openKeyId)
+                ?.let(sections::add)
         }
 
         // The rule sits BETWEEN groups, so the first one doesn't draw it.
@@ -722,6 +907,79 @@ object BufferListModel {
             sections[index] = sections[index].withHeader(sections[index].header.copy(ruleAbove = true))
         }
         return sections
+    }
+
+    /**
+     * A group's section. Folded, it keeps only the rows `SidebarFold` lists: the open buffer and
+     * any with something new, in one run with no pinned break.
+     */
+    internal fun section(
+        id: SectionId,
+        header: Header,
+        pinned: List<Row> = emptyList(),
+        rows: List<Row>,
+        openKeyId: String?,
+    ): Section {
+        if (!header.folded) return Section.of(id = id, header = header, pinned = pinned, rows = rows)
+        val listed = (pinned + rows).filter { row ->
+            SidebarFold.listedWhenFolded(
+                highlights = row.buffer.highlights,
+                unread = row.displayUnread > 0,
+                active = openKeyId != null && row.buffer.key.id == openKeyId,
+            )
+        }
+        return Section.of(id = id, header = header, rows = listed)
+    }
+
+    /**
+     * A category's rows, in its order. An entry whose buffer hasn't arrived is left out, as the web
+     * leaves it: unlike a friend, there is nothing to open until it does.
+     */
+    internal fun categoryRows(entries: List<CategoryEntry>, inputs: BufferListInputs): List<Row> =
+        entries.mapNotNull { entry ->
+            val buffer = inputs.buffers[entry.key.id] ?: return@mapNotNull null
+            if (buffer.kind == BufferKind.System || buffer.kind == BufferKind.Server) return@mapNotNull null
+            // Channels and DMs together, so each row carries what its kind would anywhere else.
+            Row(
+                buffer = buffer,
+                networkName = inputs.networks[entry.networkId]?.displayName,
+                presence = peerPresence(buffer, inputs),
+                label = peerLabel(buffer, inputs),
+                muted = isMuted(buffer, inputs),
+                parted = inputs.state.isParted(buffer.key),
+                hasDraft = inputs.hasDraft(buffer.key),
+            )
+        }
+
+    /** Every category's stored row order (bufferIds), by category id. */
+    fun bufferOrders(categories: List<BufferCategory>): Map<Int, List<Int>> =
+        categories.associate { category -> category.id to category.buffers.map { it.bufferId } }
+
+    /** The drops still waiting on an echo: made in this burst, over an order the store still holds. */
+    fun currentDrops(
+        drops: Map<Int, CategoryDrop>,
+        categories: List<BufferCategory>,
+        burstGeneration: Int,
+    ): Map<Int, CategoryDrop> {
+        if (drops.isEmpty()) return drops
+        val stored = bufferOrders(categories)
+        return drops.filter { (id, drop) -> drop.burstAtDrop == burstGeneration && stored[id] == drop.storedIds }
+    }
+
+    /**
+     * [categories] with each just-dropped row order applied until its echo, for the reason
+     * [orderedFavorites] gives. Any change to that category's order is authoritative, and a drop
+     * made over another order is ignored.
+     */
+    fun orderedCategories(categories: List<BufferCategory>, drops: Map<Int, CategoryDrop>): List<BufferCategory> {
+        if (drops.isEmpty()) return categories
+        return categories.map { category ->
+            val drop = drops[category.id]
+            if (drop == null || drop.storedIds != category.buffers.map { it.bufferId }) return@map category
+            val byId = LinkedHashMap<Int, CategoryEntry>()
+            for (entry in category.buffers) byId.putIfAbsent(entry.bufferId, entry)
+            category.copy(buffers = drop.bufferIds.mapNotNull { byId[it] })
+        }
     }
 
     /**
@@ -812,15 +1070,24 @@ object BufferListModel {
         from: Int,
         to: Int,
     ): List<Int>? {
-        val stored = orderedFavorites(favorites, optimistic).map { it.key.id }
-        // Answers `stored` unchanged — so this sends nothing — while two favorites share a key
+        return movedIds(orderedFavorites(favorites, optimistic), visible = visible, from = from, to = to)
+    }
+
+    /**
+     * [entries], a stored order as it stands on screen, with the visible row at [from] moved to
+     * [to], as bufferIds — or null when that changes nothing. Shared by a favorites drop and a
+     * category's.
+     */
+    internal fun movedIds(entries: List<FavoriteEntry>, visible: List<String>, from: Int, to: Int): List<Int>? {
+        val stored = entries.map { it.key.id }
+        // Answers `stored` unchanged — so this sends nothing — while two entries share a key
         // (the nick-change collision `Section.of` de-duplicates): `FavoriteOrder` finds a slot
         // count that doesn't match the visible rows and refuses. That is what makes the key→id map
         // below safe; it never sees a duplicated key.
         val reordered = FavoriteOrder.moved(stored, visible = visible, from = from, to = to)
         if (reordered == stored) return null
         val idByKey = LinkedHashMap<String, Int>()
-        for (entry in favorites) idByKey.putIfAbsent(entry.key.id, entry.bufferId)
+        for (entry in entries) idByKey.putIfAbsent(entry.key.id, entry.bufferId)
         return reordered.mapNotNull { idByKey[it] }
     }
 
@@ -860,39 +1127,40 @@ object BufferListModel {
     }
 
     /**
-     * Tag the rows whose names collide **within this one group** with a short `li` network hint.
-     *
-     * Per group, not pooled across Friends and Favorites: a group is the set you actually scan as
-     * a set. Two identical names under one header are the confusion worth spending a label on; the
-     * same name under two different headers already reads as two different things. And only on a
-     * collision, because both groups are curated — you put each row there, so you know which
-     * network it's on until two of them read alike.
-     *
-     * Gated on the ACCOUNT having more than one network, which only changes when you add or remove
-     * one, so a label can't come and go under rows you never touched. The gate is a no-op for the
-     * collision itself — two rows sharing a name in one group are necessarily on different
-     * networks, a buffer key being network + target.
-     *
-     * [abbreviations] is computed once by the caller: it depends only on the account's networks,
-     * and a rebuild runs on every state change. It carries exactly one entry per network (see
-     * `NetworkAbbreviation`), which is what makes its size the gate above.
-     *
-     * Names compare folded the way `BufferKey.id` folds them (`lowercase()`), so a hint appears
-     * exactly where two keys would differ only by network.
+     * What a row prints, folded for comparing the way `BufferKey.id` folds (`lowercase()`): a DM's
+     * display name where it has one (lurker#1203), since two friends on two networks with one
+     * display name collide on screen whatever their nicks are.
      */
-    internal fun addNetworkHints(abbreviations: Map<Int, String>, rows: List<Row>): List<Row> {
-        if (abbreviations.size <= 1) return rows
-        // Counted on what the row PRINTS — a DM's display name where it has one (lurker#1203) — since
-        // two friends on two networks with one display name collide on screen whatever their nicks are.
-        fun printed(row: Row) = (row.label ?: row.buffer.target).lowercase()
+    private fun foldedName(row: Row): String = (row.label ?: row.buffer.target).lowercase()
+
+    /**
+     * The names more than one of these rows prints.
+     *
+     * Counted across Friends, Favorites and every category together, as the web counts them: they
+     * are one stretch of rows from any network, and a name is ambiguous anywhere in it.
+     *
+     * Empty unless the ACCOUNT has more than one network, which only changes when you add or remove
+     * one, so a label can't come and go under rows you never touched. [abbreviations] carries
+     * exactly one entry per network (see `NetworkAbbreviation`), which is what makes its size that
+     * gate.
+     */
+    internal fun collidingNames(abbreviations: Map<Int, String>, rows: List<Row>): Set<String> {
+        if (abbreviations.size <= 1) return emptySet()
         val counts = HashMap<String, Int>()
-        for (row in rows) counts.merge(printed(row), 1, Int::plus)
-        val hinted = counts.filterValues { it > 1 }.keys
-        if (hinted.isEmpty()) return rows
+        for (row in rows) counts.merge(foldedName(row), 1, Int::plus)
+        return counts.filterValues { it > 1 }.keys
+    }
+
+    /**
+     * Tag the rows whose name is one of [colliding] with a short `li` network hint. Only on a
+     * collision: these groups are curated — you put each row there, so you know which network it's
+     * on until two of them read alike.
+     */
+    internal fun addNetworkHints(abbreviations: Map<Int, String>, colliding: Set<String>, rows: List<Row>): List<Row> {
+        if (colliding.isEmpty()) return rows
         return rows.map { row ->
-            val networkId = row.buffer.networkId
-            val abbreviation = networkId?.let { abbreviations[it] }
-            if (printed(row) in hinted && abbreviation != null) row.copy(networkHint = abbreviation) else row
+            val abbreviation = row.buffer.networkId?.let { abbreviations[it] }
+            if (foldedName(row) in colliding && abbreviation != null) row.copy(networkHint = abbreviation) else row
         }
     }
 
@@ -927,6 +1195,7 @@ object BufferListModel {
         network: Network?,
         buffers: List<Buffer>,
         inputs: BufferListInputs,
+        openKeyId: String? = null,
     ): Section? {
         if (buffers.isEmpty()) return null
         val log = buffers.firstOrNull { it.kind == BufferKind.Server }
@@ -939,6 +1208,9 @@ object BufferListModel {
             // placeholder surviving where its fix didn't reach, and it reads as a real name.
             title = network?.displayName ?: Network.unnamedDisplayName,
             log = log?.let { rosterRow(it, inputs) },
+            // Only on a server that folds networks: see `ChatState.networkFoldKnown`.
+            fold = if (inputs.networkFoldKnown) FoldTarget.Network(networkId) else null,
+            folded = inputs.networkFoldKnown && inputs.foldedNetworks.contains(networkId),
         )
         if (network != null) {
             // Layered outside-in like every other status light: while this app's own socket is
@@ -953,11 +1225,12 @@ object BufferListModel {
             val words = if (appUp && network.state != ConnectionState.Connected) network.state.label.lowercase() else null
             header = header.copy(light = light, state = words)
         }
-        return Section.of(
+        return section(
             id = id,
             header = header,
             pinned = split.pinned.map { rosterRow(it, inputs) },
             rows = split.rest.map { rosterRow(it, inputs) },
+            openKeyId = openKeyId,
         )
     }
 
@@ -1012,6 +1285,35 @@ object BufferListModel {
             closeTitle = if (buffer.kind == BufferKind.Channel && !parted) "Leave" else "Close",
             notifyScope = notifyScope,
             notifyRung = notifyScope?.let { state.notifyRung(it) },
+            categories = if (state.categoriesKnown) {
+                val current = state.categoryOf(buffer.key)?.id
+                state.categories.map { CategoryChoice(id = it.id, name = it.name, current = it.id == current) }
+            } else {
+                null
+            },
+        )
+    }
+
+    /**
+     * A name typed into the category dialog: usable when it isn't empty, unchanged, too long, or
+     * another category's. This one's own name in another case is a rename.
+     */
+    fun checkCategoryName(
+        text: String,
+        categories: List<BufferCategory>,
+        renaming: CategoryPrompt.Rename?,
+    ): CategoryNameCheck {
+        val name = BufferCategory.normalized(text)
+        val taken = categories.firstOrNull { it.name.lowercase() == name.lowercase() && it.id != renaming?.id }
+        val problem = when {
+            taken != null -> "There is already a category named ${taken.name}."
+            !BufferCategory.fits(name) -> "A name is ${BufferCategory.nameMax} characters at most."
+            else -> null
+        }
+        return CategoryNameCheck(
+            name = name,
+            problem = problem,
+            canConfirm = name.isNotEmpty() && problem == null && name != renaming?.name,
         )
     }
 
@@ -1051,6 +1353,9 @@ object BufferListModel {
         summary.append(unreadSummary(row.displayUnread, row.buffer.highlights))
         return summary.toString()
     }
+
+    /** What a header's fold is called when it is pressed: the web's two words. */
+    fun foldLabel(header: Header): String = if (header.folded) "Expand" else "Collapse"
 
     /** A header read aloud: only what's shown — the state, or else the log's count. */
     fun headerDescription(header: Header): String {

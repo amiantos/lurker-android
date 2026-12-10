@@ -39,6 +39,9 @@ import kotlinx.serialization.json.putJsonArray
 import net.amiantos.lurkerkit.model.AvatarSetManifest
 import net.amiantos.lurkerkit.model.AvatarSets
 import net.amiantos.lurkerkit.model.BufferKey
+import net.amiantos.lurkerkit.model.CategoryWrite
+import net.amiantos.lurkerkit.model.FoldVerb
+import net.amiantos.lurkerkit.model.SidebarSection
 import net.amiantos.lurkerkit.model.CertificateExport
 import net.amiantos.lurkerkit.model.CertificateResult
 import net.amiantos.lurkerkit.model.CertificateSource
@@ -1802,6 +1805,28 @@ internal class LurkerClient(
             },
         )
     }
+
+    /**
+     * One change to the user's custom categories (lurker#1531). Nothing is written locally:
+     * the server answers every one with `categories-changed`, refused or not, and that frame
+     * is what the list is drawn from. False when it went nowhere.
+     */
+    fun writeCategory(write: CategoryWrite, bufferId: Int? = null): Boolean = send(write.verb(bufferId = bufferId))
+
+    /** Fold a category to its header, or open it (`set-category-collapsed`). */
+    fun setCategoryCollapsed(id: Int, collapsed: Boolean): Boolean =
+        send(FoldVerb.category(id = id, collapsed = collapsed))
+
+    /** The same for Friends or Favorites (`set-section-collapsed`). */
+    fun setSectionCollapsed(section: SidebarSection, collapsed: Boolean): Boolean =
+        send(FoldVerb.section(section, collapsed = collapsed))
+
+    /**
+     * The same for a network (`set-network-collapsed`, lurker#1432), echoed to every device as
+     * `network-collapsed-changed`.
+     */
+    fun setNetworkCollapsed(networkId: Int, collapsed: Boolean): Boolean =
+        send(FoldVerb.network(id = networkId, collapsed = collapsed))
 
     /**
      * Report whether the user can actually SEE the app (lurker#490).

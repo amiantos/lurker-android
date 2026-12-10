@@ -3,6 +3,7 @@
 
 package net.amiantos.lurkerkit.commands
 
+import net.amiantos.lurkerkit.model.CategoryWrite
 import net.amiantos.lurkerkit.model.ChannelName
 import net.amiantos.lurkerkit.model.IgnoreRule
 
@@ -135,6 +136,12 @@ sealed interface CommandEffect {
         val pattern: String,
         val receipt: String,
     ) : CommandEffect
+
+    /**
+     * Ask the server for one change to the user's categories (lurker#1531). `receipt` is
+     * withheld when the verb never reached a socket, as the ignore and relay receipts are.
+     */
+    data class Category(val write: CategoryWrite, val receipt: String) : CommandEffect
 
     /**
      * Open a person's profile (lurker-ios#12) — what `/whois` does now.
@@ -691,6 +698,28 @@ object CommandRegistry {
                 ArgSpec("nick", ArgKind.Nick, optional = true),
                 ArgSpec("pattern", ArgKind.Text, optional = true, rest = true),
             ),
+        ),
+        CommandSpec(
+            listOf("category", "cat"), CommandCategory.App, "Custom categories in the buffer list",
+            forms = listOf(
+                listOf(ArgSpec("list", ArgKind.Keyword, optional = true)),
+                listOf(ArgSpec("add", ArgKind.Keyword), ArgSpec("name", ArgKind.Text, rest = true)),
+                listOf(
+                    ArgSpec("rename", ArgKind.Keyword), ArgSpec("name", ArgKind.Word),
+                    ArgSpec("new name", ArgKind.Word),
+                ),
+                listOf(ArgSpec("remove", ArgKind.Keyword), ArgSpec("name", ArgKind.Text, rest = true)),
+                listOf(
+                    ArgSpec("order", ArgKind.Keyword), ArgSpec("name", ArgKind.Word),
+                    ArgSpec("position", ArgKind.Word),
+                ),
+                listOf(
+                    ArgSpec("move", ArgKind.Keyword), ArgSpec("buffer", ArgKind.Word, optional = true),
+                    ArgSpec("name", ArgKind.Text, rest = true),
+                ),
+                listOf(ArgSpec("unmove", ArgKind.Keyword), ArgSpec("buffer", ArgKind.Word, optional = true)),
+            ),
+            networkAgnostic = true,
         ),
         CommandSpec(listOf("commands"), CommandCategory.App, "List the commands you can run", networkAgnostic = true),
     )

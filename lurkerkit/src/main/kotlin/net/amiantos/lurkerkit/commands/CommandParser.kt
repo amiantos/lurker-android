@@ -4,6 +4,9 @@
 package net.amiantos.lurkerkit.commands
 
 import net.amiantos.lurkerkit.support.graphemeBoundaries
+import net.amiantos.lurkerkit.model.BufferCategory
+import net.amiantos.lurkerkit.model.BufferKey
+import net.amiantos.lurkerkit.model.CategoryWrite
 import net.amiantos.lurkerkit.model.ChannelName
 import net.amiantos.lurkerkit.model.DccChat
 import net.amiantos.lurkerkit.model.IgnoreRule
@@ -138,6 +141,7 @@ object CommandParser {
         target: String,
         ignores: IgnoreSet? = IgnoreSet.empty,
         relayBots: RelayBotSet? = RelayBotSet.empty,
+        categories: List<BufferCategory>? = emptyList(),
         modeSpec: ModeSpec? = null,
         hasBuffer: (String) -> Boolean = { false },
         now: Instant = Instant.now(),
@@ -175,6 +179,7 @@ object CommandParser {
             resolve(
                 verb = verb, fullBody = body, argLine = argLine, rest = rest,
                 networkId = networkId, target = target, ignores = ignores, relayBots = relayBots,
+                categories = categories,
                 modeSpec = modeSpec, hasBuffer = hasBuffer, now = now, formatted = formatted,
             )
         )
@@ -191,6 +196,7 @@ object CommandParser {
         target: String,
         ignores: IgnoreSet?,
         relayBots: RelayBotSet?,
+        categories: List<BufferCategory>?,
         modeSpec: ModeSpec?,
         hasBuffer: (String) -> Boolean,
         now: Instant,
@@ -231,6 +237,13 @@ object CommandParser {
             "unignore" ->
                 return resolveUnignore(
                     argLine = argLine, networkId = networkId, ignores = ignores, now = now, formatted = formatted,
+                )
+            // Categories are the account's, not a network's: listing, making and ordering them
+            // runs anywhere. Only filing a buffer needs one, and that is checked where it's read.
+            "category", "cat" ->
+                return resolveCategory(
+                    argLine = argLine, networkId = networkId, target = target,
+                    categories = categories, hasBuffer = hasBuffer,
                 )
             // Intercepted rather than rawed, and above the gate because none of them is about a
             // network: `SERVER` is a server-to-server command, and what people mean by it (and by the
@@ -1026,6 +1039,159 @@ object CommandParser {
      * bridge is talking is asking "how do I fix this", and "none" alone answers a different
      * question than the one they have.
      */
+    // MARK: - Categories (lurker#1531)
+
+    /**
+     * `/category`: with no arguments the listing, otherwise one change to ask the server for.
+     *
+     * Resolved against the categories as they stand, so a name already taken or not found is
+     * caught before anything is sent. Nothing is written locally: the change is drawn when
+     * `categories-changed` lands.
+     */
+    private fun resolveCategory(
+        argLine: String,
+        networkId: Int?,
+        target: String,
+        categories: List<BufferCategory>?,
+        hasBuffer: (String) -> Boolean,
+    ): List<CommandEffect> {
+        fun fail(message: String): List<CommandEffect> = listOf(CommandEffect.Info("/category: $message"))
+        val parsed = CategoryArgs.parse(argLine)
+        if (parsed is CategoryArgs.Parsed.Failure) return fail(parsed.message)
+        // Every form below reads the categories: a name is found, or found taken, in them. Made
+        // against a set still in flight that would be a confident "no category named Work".
+        if (categories == null) {
+            return listOf(
+                CommandEffect.Info(
+                    "Your categories haven't arrived. Try again once you're connected; " +
+                        "they need a server on Lurker 2.9.0 or later.",
+                ),
+            )
+        }
+        fun named(name: String): BufferCategory? {
+            val want = BufferCategory.normalized(name).lowercase()
+            return categories.firstOrNull { it.name.lowercase() == want }
+        }
+        fun missing(name: String): List<CommandEffect> = fail("no category named \"$name\". /category list")
+        fun holder(key: BufferKey): BufferCategory? =
+            categories.firstOrNull { category -> category.buffers.any { it.key.id == key.id } }
+        // The buffer a subcommand acts on: the one named, on this network, or the one the
+        // command was typed in. A failure is why there isn't one.
+        fun buffer(name: String?): Result<BufferKey, String> {
+            if (networkId == null) return Result.Failure("run this from a buffer on the network, not here.")
+            if (name == null) {
+                return if (target.startsWith(":")) {
+                    Result.Failure("a server buffer stays with its network. Name a channel or a DM.")
+                } else {
+                    Result.Success(BufferKey(networkId = networkId, target = target))
+                }
+            }
+            if (name.startsWith(":") || !hasBuffer(name)) {
+                return Result.Failure("no open buffer named $name on this network.")
+            }
+            return Result.Success(BufferKey(networkId = networkId, target = name))
+        }
+        val tooLong = "a name is ${BufferCategory.nameMax} characters at most."
+
+        when (parsed) {
+            is CategoryArgs.Parsed.Failure -> return fail(parsed.message)
+            is CategoryArgs.Parsed.List -> return listOf(CommandEffect.Info(categoryListing(categories)))
+            is CategoryArgs.Parsed.Add -> {
+                if (!BufferCategory.fits(parsed.name)) return fail(tooLong)
+                named(parsed.name)?.let { return fail("there is already a category named \"${it.name}\".") }
+                return listOf(
+                    CommandEffect.Category(
+                        CategoryWrite.Create(name = parsed.name), receipt = "added category ${parsed.name}.",
+                    ),
+                )
+            }
+            is CategoryArgs.Parsed.Rename -> {
+                if (!BufferCategory.fits(parsed.to)) return fail(tooLong)
+                val from = named(parsed.name) ?: return missing(parsed.name)
+                // Its own name in another case is a rename; another's name is taken.
+                named(parsed.to)?.takeIf { it.id != from.id }?.let {
+                    return fail("there is already a category named \"${it.name}\".")
+                }
+                return listOf(
+                    CommandEffect.Category(
+                        CategoryWrite.Rename(id = from.id, name = parsed.to),
+                        receipt = "renamed ${from.name} to ${parsed.to}.",
+                    ),
+                )
+            }
+            is CategoryArgs.Parsed.Remove -> {
+                val category = named(parsed.name) ?: return missing(parsed.name)
+                val count = category.buffers.size
+                val back = when (count) {
+                    0 -> ""
+                    1 -> " Its buffer is back under its network."
+                    else -> " Its $count buffers are back under their networks."
+                }
+                return listOf(
+                    CommandEffect.Category(
+                        CategoryWrite.Delete(id = category.id), receipt = "removed category ${category.name}.$back",
+                    ),
+                )
+            }
+            is CategoryArgs.Parsed.Order -> {
+                val category = named(parsed.name) ?: return missing(parsed.name)
+                val ids = categories.map { it.id }.filter { it != category.id }.toMutableList()
+                val at = minOf(parsed.position, ids.size + 1)
+                ids.add(at - 1, category.id)
+                return listOf(
+                    CommandEffect.Category(
+                        CategoryWrite.Reorder(ids = ids), receipt = "moved ${category.name} to position $at.",
+                    ),
+                )
+            }
+            is CategoryArgs.Parsed.Move -> {
+                val (bufferName, categoryName) = CategoryArgs.splitMove(parsed.words) { named(it) != null }
+                val category = named(categoryName)
+                    ?: return fail("no category named \"$categoryName\". /category add $categoryName")
+                return when (val found = buffer(bufferName)) {
+                    is Result.Failure -> fail(found.error)
+                    is Result.Success -> {
+                        val key = found.value
+                        if (holder(key)?.id == category.id) {
+                            fail("${key.target} is already in ${category.name}.")
+                        } else {
+                            listOf(
+                                CommandEffect.Category(
+                                    CategoryWrite.Place(key, categoryId = category.id),
+                                    receipt = "moved ${key.target} to ${category.name}.",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            is CategoryArgs.Parsed.Unmove ->
+                return when (val found = buffer(parsed.buffer)) {
+                    is Result.Failure -> fail(found.error)
+                    is Result.Success -> {
+                        val key = found.value
+                        val from = holder(key) ?: return fail("${key.target} is not in a category.")
+                        listOf(
+                            CommandEffect.Category(
+                                CategoryWrite.Place(key, categoryId = null),
+                                receipt = "took ${key.target} out of ${from.name}.",
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    /** The `/category` listing as one block, like `/relay`'s. */
+    private fun categoryListing(categories: List<BufferCategory>): String {
+        if (categories.isEmpty()) return "no categories yet. /category add <name>"
+        val lines = categories.map { category ->
+            val rows = category.buffers.joinToString(", ") { it.target }
+            "  ${category.name}${if (category.collapsed) " (folded)" else ""}${if (rows.isEmpty()) "" else "  — $rows"}"
+        }
+        return (listOf("categories (${categories.size}):") + lines).joinToString("\n")
+    }
+
     private fun relayListing(bots: List<RelayBot>): String {
         if (bots.isEmpty()) {
             return "No relay bots marked on this network. /relay add <nick>"

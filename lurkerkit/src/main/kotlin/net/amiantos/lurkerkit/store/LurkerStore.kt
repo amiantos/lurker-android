@@ -21,7 +21,10 @@ import net.amiantos.lurkerkit.model.DraftEntry
 import net.amiantos.lurkerkit.model.DraftReply
 import net.amiantos.lurkerkit.model.Drafts
 import net.amiantos.lurkerkit.model.EventType
+import net.amiantos.lurkerkit.model.BufferCategory
+import net.amiantos.lurkerkit.model.CategoryEntry
 import net.amiantos.lurkerkit.model.FavoriteEntry
+import net.amiantos.lurkerkit.model.SidebarSection
 import net.amiantos.lurkerkit.model.FriendPresence
 import net.amiantos.lurkerkit.model.IgnoreMatch
 import net.amiantos.lurkerkit.model.IgnoreRule
@@ -184,6 +187,30 @@ data class ChatState(
      * Favorites.
      */
     val favorites: List<FavoriteEntry> = emptyList(),
+    /**
+     * The user's custom categories (lurker#1531), in sidebar order: seeded and replaced whole
+     * by `categories-changed`. Empty on a server that predates them.
+     */
+    val categories: List<BufferCategory> = emptyList(),
+    /**
+     * Whether this server has said anything about categories at all. An empty list alone
+     * can't tell "none yet" from a server that predates them, where a New Category… item
+     * would be a tap that does nothing.
+     */
+    val categoriesKnown: Boolean = false,
+    /** The built-in sections that are folded to their header (`categories-changed`'s `sections`). */
+    val foldedSections: Set<SidebarSection> = emptySet(),
+    /**
+     * The networks folded to their header (lurker#1432): the snapshot's `collapsed`, then
+     * `network-collapsed-changed`. A set and not a field on `Network`, whose rows the roster
+     * merge rewrites.
+     */
+    val foldedNetworks: Set<Int> = emptySet(),
+    /**
+     * Whether this server folds networks at all: it has stated a fold, in a snapshot or a
+     * frame. One that predates it would refuse the verb and never keep the fold.
+     */
+    val networkFoldKnown: Boolean = false,
     /**
      * Saved-message ids — what the bookmark toggle reads. **Read through
      * `isBookmarked(_:)`.**
@@ -643,6 +670,7 @@ data class ChatState(
             networks = next.networks - id,
             peerPresence = next.peerPresence - id,
             pinned = next.pinned - id,
+            foldedNetworks = next.foldedNetworks - id,
             nickNotes = next.nickNotes.removing(networkId = id),
             userMetadata = next.userMetadata.removing(networkId = id),
             whois = next.whois - id,
@@ -1080,6 +1108,16 @@ data class ChatState(
      * future fold correction would have to chase individually.
      */
     fun isFavorite(key: BufferKey): Boolean = favorites.any { it.key.id == key.id }
+
+    /** The category a buffer is filed in, or null. Keyed as `isFavorite` is. */
+    fun categoryOf(key: BufferKey): BufferCategory? =
+        categories.firstOrNull { category -> category.buffers.any { it.key.id == key.id } }
+
+    /** A category by name, without case, as the server holds names unique. */
+    fun categoryNamed(name: String): BufferCategory? {
+        val want = BufferCategory.normalized(name).lowercase()
+        return categories.firstOrNull { it.name.lowercase() == want }
+    }
 
     /**
      * Whether every message in this channel notifies — its `notify_always` flag, the "All
@@ -1816,6 +1854,26 @@ internal class LurkerStore(private val clock: () -> Instant = Instant::now) {
                         lastReadId = frame.lastReadId, unread = frame.unread, highlights = frame.highlights,
                     )
                 is ServerFrame.FavoritesChanged -> state.copy(favorites = frame.favorites)
+                is ServerFrame.CategoriesChanged -> {
+                    var folded = state.foldedSections
+                    for ((section, stated) in listOf(
+                        SidebarSection.Friends to frame.sections.friends,
+                        SidebarSection.Favorites to frame.sections.favorites,
+                    )) {
+                        if (stated == null) continue
+                        folded = if (stated) folded + section else folded - section
+                    }
+                    state.copy(categories = frame.categories, categoriesKnown = true, foldedSections = folded)
+                }
+                is ServerFrame.NetworkCollapsedChanged ->
+                    state.copy(
+                        foldedNetworks = if (frame.collapsed) {
+                            state.foldedNetworks + frame.networkId
+                        } else {
+                            state.foldedNetworks - frame.networkId
+                        },
+                        networkFoldKnown = true,
+                    )
                 is ServerFrame.Reaction -> state.applyReaction(frame.change)
                 is ServerFrame.ReactionsSync ->
                     state.applyReactionsSync(messageIds = frame.messageIds, found = frame.reactions)
@@ -2161,6 +2219,20 @@ internal class LurkerStore(private val clock: () -> Instant = Instant::now) {
                             entry
                         }
                     },
+                    // A category's entries carry target strings the same way, and are rewritten
+                    // the same way: left alone, the renamed buffer would drop back under its
+                    // network until the next `categories-changed`.
+                    categories = next.categories.map { category ->
+                        category.copy(
+                            buffers = category.buffers.map { entry ->
+                                if (entry.bufferId == bufferId) {
+                                    CategoryEntry(networkId = entry.networkId, target = to, bufferId = bufferId)
+                                } else {
+                                    entry
+                                }
+                            },
+                        )
+                    },
                 )
             }
             return next
@@ -2334,6 +2406,8 @@ internal class LurkerStore(private val clock: () -> Instant = Instant::now) {
             val burstSeen = LinkedHashSet(state.burstSeen)
             val peerPresence = LinkedHashMap(state.peerPresence)
             val pinned = LinkedHashMap(state.pinned)
+            val foldedNetworks = LinkedHashSet(state.foldedNetworks)
+            var networkFoldKnown = state.networkFoldKnown
             for (snapshot in networks) {
                 val existing = nets[snapshot.id]
                 if (existing != null) {
@@ -2388,6 +2462,11 @@ internal class LurkerStore(private val clock: () -> Instant = Instant::now) {
                 // Same rule for pins, and the same reason: a pin dropped from the web while this
                 // device was away has to disappear here rather than survive as a leftover.
                 pinned[snapshot.id] = snapshot.pinned
+                // And for the fold: the snapshot states it for every network it names.
+                snapshot.collapsed?.let { collapsed ->
+                    networkFoldKnown = true
+                    if (collapsed) foldedNetworks.add(snapshot.id) else foldedNetworks.remove(snapshot.id)
+                }
             }
             return state.copy(
                 ignores = IgnoreSet(global = globalIgnores, byNetwork = ignoresByNetwork),
@@ -2405,6 +2484,8 @@ internal class LurkerStore(private val clock: () -> Instant = Instant::now) {
                 burstSeen = burstSeen,
                 peerPresence = peerPresence,
                 pinned = pinned,
+                foldedNetworks = foldedNetworks,
+                networkFoldKnown = networkFoldKnown,
             )
         }
 
