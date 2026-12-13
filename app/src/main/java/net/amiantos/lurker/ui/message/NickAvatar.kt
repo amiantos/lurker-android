@@ -55,9 +55,8 @@ enum class AvatarMark {
  * Everything one tile needs, resolved from the store once per row — lurker-ios's `NickAvatarView.Spec`
  * (lurker#607, Mobile lurker#1203), the web's `NickAvatar.vue` props.
  *
- * A square in the nick's colour. On it, in this order of preference: the picture the user set through
- * IRCv3 metadata, as the server minted it; else one image from the active tile set, picked by
- * `AvatarTiles.index` so every client draws the same one; else, for an Initial set, the first letter of
+ * An IRCv3 metadata picture sits directly on the chat background. The fallback uses the nick's
+ * colour behind a tile picked by `AvatarTiles.index` or, for an Initial set, the first letter of
  * the shown name. A notice's head and a server line's head get a glyph over the colour instead of a
  * face — a megaphone, a rack — as the web gives them.
  */
@@ -239,7 +238,7 @@ fun NickAvatarTile(spec: AvatarSpec, size: Dp, media: MediaSource, onTap: (() ->
         modifier
             .size(size)
             .clip(RoundedCornerShape(6.dp))
-            .background(spec.color)
+            .background(if (avatar.value != null) Color.Transparent else spec.color)
             .then(
                 if (onTap != null) {
                     Modifier
